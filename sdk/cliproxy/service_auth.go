@@ -736,6 +736,7 @@ func (s *Service) applyRetryConfig(cfg *config.Config) {
 	s.coreManager.SetRetryConfig(cfg.RequestRetry, maxInterval, cfg.MaxRetryCredentials)
 	coreauth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
 	coreauth.SetQuotaCooldownResponseMode(cfg.QuotaCooldownResponseMode)
+	coreauth.SetQuotaRecheckIntervalSeconds(cfg.QuotaRecheckIntervalSeconds)
 }
 
 func (s *Service) configureCooldownStateStore(cfg *config.Config) {

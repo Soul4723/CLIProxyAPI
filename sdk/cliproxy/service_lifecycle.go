@@ -104,6 +104,8 @@ func (s *Service) Run(ctx context.Context) error {
 		interval := 15 * time.Minute
 		s.coreManager.StartAutoRefresh(ctx, interval)
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
+		s.coreManager.StartQuotaRecheck(ctx)
+		log.Info("core auth quota recheck started")
 	}
 
 	if !homeEnabled {

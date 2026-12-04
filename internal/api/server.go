@@ -249,6 +249,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	auth.SetQuotaCooldownDisabled(cfg.DisableCooling)
 	auth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
 	auth.SetQuotaCooldownResponseMode(cfg.QuotaCooldownResponseMode)
+	auth.SetQuotaRecheckIntervalSeconds(cfg.QuotaRecheckIntervalSeconds)
 	applySignatureCacheConfig(nil, cfg)
 	applyClaudeToolSearchConfig(cfg)
 	// Initialize management handler

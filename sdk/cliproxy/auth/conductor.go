@@ -280,6 +280,8 @@ type Manager struct {
 	// Auto refresh state
 	refreshCancel context.CancelFunc
 	refreshLoop   *authAutoRefreshLoop
+	// quotaRecheckCancel stops the background quota recheck loop.
+	quotaRecheckCancel context.CancelFunc
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
 	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.

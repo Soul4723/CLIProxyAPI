@@ -292,6 +292,13 @@ routing:
     # than 5 minutes away; otherwise the retryable answer is kept.
     quota-response-mode: retryable
 
+    # Interval in seconds for rechecking credentials held in a quota cooldown (429) with more than
+    # 10 minutes left: one small account-pinned probe per credential, one at a time. A completed probe
+    # releases the cooldown early (the provider reset the quota before the announced time); another
+    # 429 keeps it cooling until the new reset. Default 900; set to 0 or below to turn it off.
+    # The recheck is also off when disable-cooling is true.
+    quota-recheck-interval-seconds: 900
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/

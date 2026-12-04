@@ -122,6 +122,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 	if oldCfg == nil || oldCfg.QuotaCooldownResponseMode != cfg.QuotaCooldownResponseMode {
 		auth.SetQuotaCooldownResponseMode(cfg.QuotaCooldownResponseMode)
 	}
+	if oldCfg == nil || oldCfg.QuotaRecheckIntervalSeconds != cfg.QuotaRecheckIntervalSeconds {
+		auth.SetQuotaRecheckIntervalSeconds(cfg.QuotaRecheckIntervalSeconds)
+	}
 
 	if oldCfg != nil && oldCfg.DisableImageGeneration != cfg.DisableImageGeneration {
 		log.Infof("disable-image-generation updated: %v -> %v", oldCfg.DisableImageGeneration, cfg.DisableImageGeneration)

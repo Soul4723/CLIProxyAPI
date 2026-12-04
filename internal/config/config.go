@@ -115,6 +115,10 @@ type Config struct {
 	// "usage-limit", which answers a pool whose every credential is out of
 	// quota until a known reset with a final usage limit.
 	QuotaCooldownResponseMode string `yaml:"quota-cooldown-response-mode,omitempty" json:"quota-cooldown-response-mode,omitempty"`
+	// QuotaRecheckIntervalSeconds controls how often credentials in a long quota cooldown are probed
+	// to notice a quota that came back before the announced reset.
+	// Default 900. 0 or negative turns the recheck off; it is also off when disable-cooling is true.
+	QuotaRecheckIntervalSeconds int `yaml:"quota-recheck-interval-seconds" json:"quota-recheck-interval-seconds"`
 
 	// AuthAutoRefreshWorkers overrides the size of the core auth auto-refresh and manual refresh-all worker pool.
 	// When <= 0, the default worker count is used.
