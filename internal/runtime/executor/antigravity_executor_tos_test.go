@@ -80,7 +80,7 @@ func TestAntigravityTOSViolationParsing(t *testing.T) {
 }
 
 func TestAntigravityTOSStatusErrTerminal(t *testing.T) {
-	err := newAntigravityStatusErr(403, nil, []byte(antigravityTOSBody))
+	err := newAntigravityStatusErr(403, []byte(antigravityTOSBody))
 	if !err.credentialScoped {
 		t.Fatal("newAntigravityStatusErr(TOS).credentialScoped = false, want true (terminal credential state)")
 	}
@@ -274,12 +274,12 @@ func TestAntigravityTOSPauseWindowConfigurable(t *testing.T) {
 }
 
 func TestAntigravityTOSErrorCarriesTerminalMarker(t *testing.T) {
-	err := newAntigravityStatusErr(403, nil, []byte(antigravityTOSBody))
+	err := newAntigravityStatusErr(403, []byte(antigravityTOSBody))
 	if !err.IsTerminalTOSViolation() {
 		t.Fatal("newAntigravityStatusErr(TOS).IsTerminalTOSViolation() = false, want true")
 	}
 	// Non-TOS 403 must not be marked terminal.
-	plain := newAntigravityStatusErr(403, nil, []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
+	plain := newAntigravityStatusErr(403, []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
 	if plain.IsTerminalTOSViolation() {
 		t.Fatal("newAntigravityStatusErr(plain 403).IsTerminalTOSViolation() = true, want false")
 	}

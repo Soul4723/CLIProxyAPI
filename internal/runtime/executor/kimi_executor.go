@@ -442,7 +442,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				return true
 			}
 			if !isDone {
-				if streamErr, isErr := openAICompatStreamDataError(payload, eventName); isErr {
+				if streamErr, isErr := openAICompatStreamDataError(payload, eventName, httpResp.Header); isErr {
 					failStream(streamErr, true)
 					streamFailed = true
 					return true
@@ -513,7 +513,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				continue
 			}
 			if bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
-				if streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent); isErr {
+				if streamErr, isErr := openAICompatStreamDataError(trimmed, upstreamEvent, httpResp.Header); isErr {
 					failStream(streamErr, true)
 					streamFailed = true
 					break scanLoop
@@ -885,7 +885,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 					dataType := strings.TrimSpace(ojson.GetBytesNoCopy(joinedData, "type").String())
 					isTerminalFrame = kimiResponsesTerminalEvent(dataType) || kimiResponsesTerminalEvent(frameEvent)
 					if !isTerminalFrame {
-						failErr, isFailureFrame = kimiResponsesFrameError(frameEvent, joinedData)
+						failErr, isFailureFrame = kimiResponsesFrameError(frameEvent, joinedData, httpResp.Header)
 					}
 				}
 			}
@@ -1088,8 +1088,8 @@ func kimiResponsesTerminalEvent(eventName string) bool {
 	}
 }
 
-func kimiResponsesFrameError(eventName string, dataBytes []byte) (statusErr, bool) {
-	if errStream, ok := openAICompatStreamDataError(dataBytes, eventName); ok {
+func kimiResponsesFrameError(eventName string, dataBytes []byte, headers http.Header) (statusErr, bool) {
+	if errStream, ok := openAICompatStreamDataError(dataBytes, eventName, headers); ok {
 		return errStream, true
 	}
 	if openAICompatErrorEvent(eventName) {
