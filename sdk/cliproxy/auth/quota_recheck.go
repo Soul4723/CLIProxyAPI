@@ -18,7 +18,9 @@ const (
 	// quotaRecheckMinRemaining skips cooldowns that end soon anyway.
 	quotaRecheckMinRemaining = 10 * time.Minute
 	// quotaRecheckProbeTimeout bounds one background probe so a stalled
-	// upstream cannot hold up the sequential recheck round.
+	// upstream cannot hold up the sequential recheck round. Like the management
+	// APICall timeout, this is a deliberate exception to the no-timeout rule in
+	// AGENTS.md: the probe is a one-word ping, never a client stream.
 	quotaRecheckProbeTimeout = 60 * time.Second
 	// quotaRecheckPollInterval is how often the loop re-reads the configured
 	// interval, so config reloads take effect without a restart.
