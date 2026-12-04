@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -35,8 +36,12 @@ func ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 // convertOpenAIResponsesRequestToOpenAIChatCompletions also reports a file or
 // audio part Chat Completions cannot receive when it leaves a user turn with
 // nothing to send.
-func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inputRawJSON []byte, stream bool, inlineToolMedia ...bool) ([]byte, error) {
 	rawJSON := inputRawJSON
+	toolMedia := relayToolFiles
+	if len(inlineToolMedia) > 0 && inlineToolMedia[0] {
+		toolMedia = inlineToolAttachments
+	}
 	var drops translatorcommon.UserTurnDrops
 	var toolOutputErr error
 	// Base OpenAI chat completions template with default values
@@ -377,7 +382,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					latestReasoningContent = rc
 				}
 				// Buffer consecutive function calls and emit them as one assistant message.
-				toolCallDoc := ojson.NewDocString(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
+				toolCallDoc := ojson.NewDocString(`{"id":"","type":"function","function":{"name":"","arguments":"{}"}}`)
 
 				if callId := translatorcommon.ExtractResponsesCallID(item); callId != "" {
 					_ = toolCallDoc.Set("id", callId)
@@ -393,7 +398,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					_ = toolCallDoc.Set("function.name", functionName)
 				}
 
-				if arguments := item.Get("arguments"); arguments.Exists() {
+				if arguments := item.Get("arguments"); arguments.Exists() && strings.TrimSpace(arguments.String()) != "" {
 					_ = toolCallDoc.Set("function.arguments", arguments.String())
 				}
 				pendingToolCalls = append(pendingToolCalls, util.ParseGJSONBytesNoCopy(toolCallDoc.Bytes()).Value())
@@ -422,7 +427,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					_ = toolMessageDoc.Set("tool_call_id", callID)
 					delete(awaitingToolOutputs, callID)
 					if output := item.Get("output"); output.Exists() {
-						fileParts, errToolOut := setFunctionCallOutputContentDoc(toolMessageDoc, output, true)
+						fileParts, errToolOut := setFunctionCallOutputContentDoc(toolMessageDoc, output, toolMedia)
 						if errToolOut != nil && toolOutputErr == nil {
 							toolOutputErr = errToolOut
 						}
@@ -479,7 +484,7 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 					_ = toolMessageDoc.Set("tool_call_id", callID)
 					delete(awaitingToolOutputs, callID)
 					if output := item.Get("output"); output.Exists() {
-						fileParts, errToolOut := setCustomToolCallOutputContentDoc(toolMessageDoc, output, true)
+						fileParts, errToolOut := setCustomToolCallOutputContentDoc(toolMessageDoc, output, toolMedia)
 						if errToolOut != nil && toolOutputErr == nil {
 							toolOutputErr = errToolOut
 						}
@@ -673,10 +678,18 @@ func convertResponsesTextFormatToChatResponseFormat(textFormat ojson.Result) []b
 	}
 }
 
-func appendStandaloneResponsesToolOutputAsUser(output ojson.Result, setContentDoc func(*ojson.Doc, ojson.Result, bool) ([][]byte, error), appendMessage func([]byte) int) error {
+type chatToolMediaMode uint8
+
+const (
+	relayToolFiles chatToolMediaMode = iota
+	standaloneToolOutput
+	inlineToolAttachments
+)
+
+func appendStandaloneResponsesToolOutputAsUser(output ojson.Result, setContentDoc func(*ojson.Doc, ojson.Result, chatToolMediaMode) ([][]byte, error), appendMessage func([]byte) int) error {
 	userMessageDoc := ojson.NewDocString(`{"role":"user","content":""}`)
 	if output.Exists() {
-		if _, errSet := setContentDoc(userMessageDoc, output, false); errSet != nil {
+		if _, errSet := setContentDoc(userMessageDoc, output, standaloneToolOutput); errSet != nil {
 			return errSet
 		}
 	}
@@ -695,21 +708,25 @@ func appendStandaloneResponsesToolOutputAsUser(output ojson.Result, setContentDo
 	return nil
 }
 
-func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Result, separateFiles bool) ([][]byte, error) {
-	structuredContent := output
+func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Result, mode chatToolMediaMode) ([][]byte, error) {
 	if output.Type == ojson.String {
-		if !ojson.Valid(output.String()) {
-			_ = toolMessageDoc.Set("content", output.String())
+		if items, ok := parseStringifiedChatToolImageParts(output.String()); ok {
+			contentItems := make([][]byte, 0, len(items))
+			for _, item := range items {
+				contentItems = append(contentItems, chatToolOutputContentPart(item, mode))
+			}
+			translatorcommon.SetRawArrayItemsDoc(toolMessageDoc, "content", contentItems)
 			return nil, nil
 		}
-		structuredContent = ojson.Parse(output.String())
+		_ = toolMessageDoc.Set("content", output.String())
+		return nil, nil
 	}
 
-	items, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
+	items, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(output)
 	if unsupportedType != "" {
 		return nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
-	if hasFile || (structuredContent.IsObject() && hasImage) {
+	if hasFile || (output.IsObject() && hasImage) {
 		if badImageType != "" {
 			return nil, &translatorcommon.UnsupportedPartError{Type: badImageType}
 		}
@@ -720,7 +737,7 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 			switch item.Get("type").String() {
 			case "input_file", "file":
 				if filePart, ok := chatToolOutputFilePart(item); ok {
-					if separateFiles {
+					if mode == relayToolFiles {
 						userMediaItems = append(userMediaItems, filePart)
 					} else {
 						toolItems = append(toolItems, filePart)
@@ -728,8 +745,8 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 				}
 			case "image_url", "input_image":
 				if _, _, ok := chatToolOutputImageFields(item); ok {
-					imgPart := chatToolOutputContentPart(item)
-					if separateFiles {
+					imgPart := chatToolOutputContentPart(item, mode)
+					if mode == relayToolFiles {
 						userMediaItems = append(userMediaItems, imgPart)
 					} else {
 						toolItems = append(toolItems, imgPart)
@@ -739,7 +756,7 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 				if item.Get("text").Type == ojson.String {
 					txt := item.Get("text").String()
 					textParts = append(textParts, txt)
-					toolItems = append(toolItems, chatToolOutputContentPart(item))
+					toolItems = append(toolItems, chatToolOutputContentPart(item, mode))
 				} else {
 					fallback := chatToolOutputFallbackPart(item)
 					textParts = append(textParts, ojson.GetBytesNoCopy(fallback, "text").String())
@@ -751,7 +768,7 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 				toolItems = append(toolItems, fallback)
 			}
 		}
-		if separateFiles {
+		if mode == relayToolFiles {
 			if len(textParts) == 0 {
 				_ = toolMessageDoc.Set("content", "Attached media from tool output follows in the user message.")
 			} else {
@@ -762,13 +779,13 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 		translatorcommon.SetRawArrayItemsDoc(toolMessageDoc, "content", toolItems)
 		return nil, nil
 	}
-	if structuredContent.IsObject() && badImageType != "" {
+	if output.IsObject() && badImageType != "" {
 		return nil, &translatorcommon.UnsupportedPartError{Type: badImageType}
 	}
 	if hasImage && !invalidTextOrImage {
 		contentItems := make([][]byte, 0, len(items))
 		for _, item := range items {
-			contentItems = append(contentItems, chatToolOutputContentPart(item))
+			contentItems = append(contentItems, chatToolOutputContentPart(item, mode))
 		}
 		translatorcommon.SetRawArrayItemsDoc(toolMessageDoc, "content", contentItems)
 		return nil, nil
@@ -778,24 +795,107 @@ func setFunctionCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Res
 	return nil, nil
 }
 
-func setCustomToolCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Result, separateFiles bool) ([][]byte, error) {
-	structuredContent := output
-	if output.Type == ojson.String && ojson.Valid(output.String()) {
-		structuredContent = ojson.Parse(output.String())
+func setCustomToolCallOutputContentDoc(toolMessageDoc *ojson.Doc, output ojson.Result, mode chatToolMediaMode) ([][]byte, error) {
+	if output.Type == ojson.String {
+		return setFunctionCallOutputContentDoc(toolMessageDoc, output, mode)
 	}
-	_, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
+	_, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(output)
 	if unsupportedType != "" {
 		return nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
-	if hasFile || (structuredContent.IsObject() && (hasImage || badImageType != "")) || (hasImage && !invalidTextOrImage) {
-		return setFunctionCallOutputContentDoc(toolMessageDoc, output, separateFiles)
+	if hasFile || (output.IsObject() && (hasImage || badImageType != "")) || (hasImage && !invalidTextOrImage) {
+		return setFunctionCallOutputContentDoc(toolMessageDoc, output, mode)
 	}
 
 	_ = toolMessageDoc.Set("content", responsesToolOutputText(output))
 	return nil, nil
 }
 
-func chatToolOutputContentPart(item ojson.Result) []byte {
+// parseStringifiedChatToolImageParts unwraps a JSON-encoded string only when it
+// is a non-empty array whose elements are all valid text or image content parts
+// with at least one usable image. Any other JSON string (such as directory
+// listings, file/audio/video records, or mixed arrays) stays plain text.
+func parseStringifiedChatToolImageParts(raw string) ([]ojson.Result, bool) {
+	trimmed := strings.Trim(raw, " \t\r\n")
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !ojson.Valid(raw) {
+		return nil, false
+	}
+	parsed := ojson.Parse(raw)
+	if !parsed.IsArray() {
+		return nil, false
+	}
+	items := parsed.Array()
+	if len(items) == 0 {
+		return nil, false
+	}
+	hasImage := false
+	for _, item := range items {
+		if !item.IsObject() {
+			return nil, false
+		}
+		itemType := item.Get("type")
+		if itemType.Type != ojson.String {
+			return nil, false
+		}
+		switch itemType.String() {
+		case "text", "input_text", "output_text":
+			if item.Get("text").Type != ojson.String {
+				return nil, false
+			}
+		case "image_url", "input_image":
+			if !isStrictStringifiedChatToolImagePart(item) {
+				return nil, false
+			}
+			hasImage = true
+		default:
+			return nil, false
+		}
+	}
+	return items, hasImage
+}
+
+func isStrictStringifiedChatToolImagePart(item ojson.Result) bool {
+	imageURL, detail, ok := chatToolOutputImageFields(item)
+	if !ok || !isUsableStringifiedChatImageURL(imageURL) {
+		return false
+	}
+	var detailValue ojson.Result
+	switch item.Get("type").String() {
+	case "image_url":
+		detailValue = item.Get("image_url.detail")
+	case "input_image":
+		detailValue = item.Get("detail")
+	default:
+		return false
+	}
+	if detailValue.Exists() && detail == "" {
+		return false
+	}
+	return true
+}
+
+func isUsableStringifiedChatImageURL(rawURL string) bool {
+	if rawURL == "" || strings.ContainsAny(rawURL, " \t\r\n") {
+		return false
+	}
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "data:") {
+		header, payload, ok := strings.Cut(rawURL[len("data:"):], ",")
+		if !ok || strings.TrimSpace(payload) == "" {
+			return false
+		}
+		mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(header)), ";")
+		return strings.HasPrefix(mediaType, "image/") && len(mediaType) > len("image/")
+	}
+	parsed, errParse := url.Parse(rawURL)
+	if errParse != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "http" || scheme == "https") && parsed.Hostname() != ""
+}
+
+func chatToolOutputContentPart(item ojson.Result, mode chatToolMediaMode) []byte {
 	itemType := item.Get("type").String()
 	switch itemType {
 	case "text", "input_text", "output_text":
@@ -809,6 +909,9 @@ func chatToolOutputContentPart(item ojson.Result) []byte {
 		}
 		partDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
 		_ = partDoc.Set("image_url.url", imageURL)
+		if desc := item.Get("description"); mode == inlineToolAttachments && desc.Type == ojson.String {
+			_ = partDoc.Set("description", desc.String())
+		}
 		if detail != "" {
 			_ = partDoc.Set("image_url.detail", detail)
 		}

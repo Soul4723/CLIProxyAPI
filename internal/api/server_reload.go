@@ -122,6 +122,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 	if oldCfg == nil || oldCfg.QuotaCooldownResponseMode != cfg.QuotaCooldownResponseMode {
 		auth.SetQuotaCooldownResponseMode(cfg.QuotaCooldownResponseMode)
 	}
+	if oldCfg == nil || oldCfg.QuotaRecheckIntervalSeconds != cfg.QuotaRecheckIntervalSeconds {
+		auth.SetQuotaRecheckIntervalSeconds(cfg.QuotaRecheckIntervalSeconds)
+	}
 
 	if oldCfg != nil && oldCfg.DisableImageGeneration != cfg.DisableImageGeneration {
 		log.Infof("disable-image-generation updated: %v -> %v", oldCfg.DisableImageGeneration, cfg.DisableImageGeneration)
@@ -293,9 +296,11 @@ func configuredSignatureCacheEnabled(cfg *config.Config) bool {
 func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	newVal := configuredSignatureCacheEnabled(cfg)
 	newStrict := configuredSignatureBypassStrict(cfg)
+	newTTL := cfg.EffectiveThoughtSignatureTTL()
 	if oldCfg == nil {
 		cache.SetSignatureCacheEnabled(newVal)
 		cache.SetSignatureBypassStrictMode(newStrict)
+		cache.SetThoughtSignatureTTL(newTTL)
 		return
 	}
 
@@ -307,6 +312,10 @@ func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	oldStrict := configuredSignatureBypassStrict(oldCfg)
 	if oldStrict != newStrict {
 		cache.SetSignatureBypassStrictMode(newStrict)
+	}
+
+	if oldCfg.EffectiveThoughtSignatureTTL() != newTTL {
+		cache.SetThoughtSignatureTTL(newTTL)
 	}
 }
 

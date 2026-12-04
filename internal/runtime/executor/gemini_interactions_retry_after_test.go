@@ -349,6 +349,6 @@ func TestAntigravityZeroRetryDelayPreservesSemantics_Issue7565(t *testing.T) {
 		t.Fatalf("decideAntigravity429 retryAfter = %v, want 0s", decision.retryAfter)
 	}
 
-	sErr := newAntigravityStatusErr(http.StatusTooManyRequests, nil, body)
+	sErr := newAntigravityStatusErr(http.StatusTooManyRequests, body)
 	assertRetryAfterDuration(t, sErr, 0)
 }
