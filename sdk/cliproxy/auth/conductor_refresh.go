@@ -175,7 +175,7 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) || m.antigravityRefreshPolicy(a).mode == "lazy" {
 		return false
 	}
-	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
+	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -404,7 +404,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		m.mu.Unlock()
 		return nil
 	}
@@ -2031,6 +2031,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}
+	if hasClaudeAccountOnHoldDisabled(auth) && !forceRefresh {
+		return nil, errors.New("auth is disabled due to account_on_hold")
+	}
 	if lazy, _ := ctx.Value(lazyCatalogRefreshKey{}).(bool); lazy {
 		if m.antigravityRefreshPolicy(auth).mode != "lazy" || auth.Disabled || auth.Status == StatusDisabled || hasAntigravityTOSViolation(auth) || hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn || hasDisabledInvalidGrantFailure(auth) {
 			return nil, errors.New("credential unavailable for lazy discovery")
@@ -2183,6 +2186,11 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	// not a broken credential; return immediately without mutating credential state.
 	if isPureRefreshRequestStopError(base.Provider, err) {
 		return nil, wrapRequestStopError(err)
+	}
+	// Caller context expiration observed before sending an OAuth request
+	// must not mark a healthy credential unavailable or set failure backoff.
+	if preFlightErr, okPreFlight := unwrapPreFlightContextError(err); okPreFlight {
+		return nil, preFlightErr
 	}
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
@@ -2370,6 +2378,37 @@ func (m *Manager) persistRefreshedTOSViolation(ctx context.Context, id string, b
 	}
 }
 
+// persistRefreshedClaudeAccountOnHold durably saves Claude account_on_hold
+// disablement recorded during a failed refresh while respecting lock ordering.
+func (m *Manager) persistRefreshedClaudeAccountOnHold(ctx context.Context, id string, base *Auth) {
+	if m == nil || id == "" {
+		return
+	}
+	releaseMutation := m.lockAuthMutation(id)
+	defer releaseMutation()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.auths[id]
+	if current == nil {
+		return
+	}
+	if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
+		return
+	}
+	if !hasClaudeAccountOnHoldDisabled(current) {
+		return
+	}
+	authID := current.ID
+	provider := current.Provider
+	if errPersist := m.persistLocked(context.WithoutCancel(ctx), current); errPersist != nil {
+		diag := internallogging.SafeDiagnosticForLog(errPersist.Error())
+		if diag == "" {
+			diag = internallogging.SafeErrorDiagnostic(errPersist)
+		}
+		log.WithFields(log.Fields{"auth_id": authID, "credential": authID, "provider": provider}).Warnf("failed to persist refreshed account_on_hold disablement for auth %s (%s): %s", provider, authID, diag)
+	}
+}
+
 func antigravityDeferredRefreshError(auth *Auth, isJobPending bool, now time.Time) error {
 	if auth == nil || isJobPending || !isAntigravityProvider(auth.Provider) {
 		return nil
@@ -2387,6 +2426,24 @@ func antigravityDeferredRefreshError(auth *Auth, isJobPending bool, now time.Tim
 		return auth.LastError
 	}
 	return errors.New("credential refresh deferred")
+}
+
+func unwrapPreFlightContextError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	type preFlightContextErr interface {
+		IsPreFlightContextError() bool
+		Unwrap() error
+	}
+	var preFlight preFlightContextErr
+	if errors.As(err, &preFlight) && preFlight != nil && preFlight.IsPreFlightContextError() {
+		if cause := preFlight.Unwrap(); cause != nil {
+			return cause, true
+		}
+		return err, true
+	}
+	return nil, false
 }
 
 func isPureRefreshRequestStopError(provider string, err error) bool {
@@ -2413,6 +2470,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	isDisabled := false
 	shouldUnschedule := false
 	tosViolationRefresh := false
+	accountOnHoldRefresh := false
+	var disabledSnapshot *Auth
 	m.mu.Lock()
 	if current := m.auths[id]; current != nil {
 		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current) {
@@ -2429,6 +2488,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.mu.Unlock()
 			return err
 		}
+		accountOnHoldRefresh = isClaudeAccountOnHoldRefreshError(current, err)
 		terminalRefresh := isTerminalRefreshError(current, err)
 		sanitizedRefreshErr := sanitizeRenewalError(current, err)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
@@ -2458,6 +2518,20 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 					current.NextRefreshAfter = now.Add(refreshFailureBackoff)
 					shouldReschedule = true
 				}
+			} else if accountOnHoldRefresh {
+				current.StatusMessage = claudeAccountOnHoldCode
+				current.Status = StatusDisabled
+				current.Disabled = true
+				current.RefreshFailures = 0
+				current.RequiresSignIn = false
+				current.RenewalVerified = false
+				current.LastRenewalVerifiedAt = time.Time{}
+				current.RejectedRefreshToken = ""
+				current.RejectedSIWCRefreshToken = ""
+				current.LastError = cloneError(sanitizedRefreshErr)
+				persistClaudeAccountOnHoldMetadata(current)
+				shouldUnschedule = true
+				disabledSnapshot = current.Clone()
 			} else {
 				if terminalRefresh || invalidGrant {
 					current.RequiresSignIn = true
@@ -2478,6 +2552,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.mu.Unlock()
 			if tosViolationUnauth {
 				m.persistRefreshedTOSViolation(ctx, id, base)
+			} else if accountOnHoldRefresh {
+				m.persistRefreshedClaudeAccountOnHold(ctx, id, base)
+			}
+			if disabledSnapshot != nil {
+				m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
+				m.applyDisabledModelProjections(disabledSnapshot, now)
 			}
 			if shouldReschedule {
 				m.queueRefreshReschedule(id)
@@ -2489,7 +2569,15 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		current.Generation++
 		current.UpdatedAt = now
 		current.LastError = refreshErrorFromError(err)
-		if terminalRefresh {
+		if accountOnHoldRefresh {
+			current.RefreshError = sanitizedRefreshErr
+			current.LastError = cloneError(sanitizedRefreshErr)
+			current.RequiresSignIn = false
+			current.RenewalVerified = false
+			current.LastRenewalVerifiedAt = time.Time{}
+			current.RejectedRefreshToken = ""
+			current.RejectedSIWCRefreshToken = ""
+		} else if terminalRefresh {
 			current.RefreshError = sanitizedRefreshErr
 			current.RequiresSignIn = true
 			current.RenewalVerified = false
@@ -2531,6 +2619,18 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				current.NextRefreshAfter = now.Add(refreshFailureBackoff)
 				shouldReschedule = true
 			}
+		} else if accountOnHoldRefresh {
+			current.StatusMessage = claudeAccountOnHoldCode
+			current.Status = StatusDisabled
+			current.Disabled = true
+			current.Unavailable = true
+			current.NextRefreshAfter = time.Time{}
+			current.NextRetryAfter = time.Time{}
+			current.RefreshFailures = 0
+			persistClaudeAccountOnHoldMetadata(current)
+			shouldUnschedule = true
+			disabledSnapshot = current.Clone()
+			log.Warnf("credential refresh failed for %s (%s): %s; disabling restricted credential", current.Provider, current.ID, sanitizedRefreshErr.Message)
 		} else if isDisabled && invalidGrant {
 			current.Unavailable = true
 			current.Status = StatusDisabled
@@ -2661,7 +2761,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
 			}
 		}
-		if shouldReschedule && !terminalRefresh && !tosViolationRefresh {
+		if shouldReschedule && !terminalRefresh && !tosViolationRefresh && !accountOnHoldRefresh {
 			if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
 				if retryAt := now.Add(*retryAfter); retryAt.After(current.NextRefreshAfter) {
 					current.NextRefreshAfter = retryAt
@@ -2669,7 +2769,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			}
 		}
 		m.auths[id] = current
-		if shouldUnschedule || tosViolationRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
+		if shouldUnschedule || tosViolationRefresh || accountOnHoldRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
 			m.notifyAuthChangeLocked(id)
 		}
 		if m.scheduler != nil {
@@ -2679,6 +2779,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	m.mu.Unlock()
 	if tosViolationRefresh {
 		m.persistRefreshedTOSViolation(ctx, id, base)
+	} else if accountOnHoldRefresh {
+		m.persistRefreshedClaudeAccountOnHold(ctx, id, base)
+	}
+	if disabledSnapshot != nil {
+		m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
+		m.applyDisabledModelProjections(disabledSnapshot, now)
 	}
 	if shouldReschedule {
 		m.queueRefreshReschedule(id)
@@ -2686,6 +2792,43 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		m.queueRefreshUnschedule(id)
 	}
 	return err
+}
+
+func (m *Manager) applyDisabledModelProjections(snapshot *Auth, now time.Time) {
+	if m == nil || snapshot == nil || snapshot.ID == "" {
+		return
+	}
+	releaseMutation := m.lockAuthMutation(snapshot.ID)
+	defer releaseMutation()
+
+	m.mu.RLock()
+	current := m.auths[snapshot.ID]
+	stillCurrent := current != nil &&
+		current.RegistrationEpoch == snapshot.RegistrationEpoch &&
+		current.CredentialVersion == snapshot.CredentialVersion &&
+		hasClaudeAccountOnHoldDisabled(current)
+	if stillCurrent {
+		snapshot = current.Clone()
+	}
+	m.mu.RUnlock()
+	if !stillCurrent {
+		return
+	}
+
+	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(snapshot.ID)
+	if len(supportedModels) == 0 {
+		return
+	}
+	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+	for _, sm := range supportedModels {
+		if sm == nil || strings.TrimSpace(sm.ID) == "" {
+			continue
+		}
+		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+	}
+	if len(projections) > 0 {
+		registry.GetGlobalRegistry().ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+	}
 }
 
 // ForceRefreshAuth triggers an immediate synchronous refresh for the credential.
