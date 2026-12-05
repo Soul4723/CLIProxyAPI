@@ -9,7 +9,6 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
-	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
@@ -273,9 +272,8 @@ func hasAntigravityBoundRequestMaterial(payload []byte) bool {
 				return !found
 			}
 			switch key.Str {
-			case "thoughtSignature", "thought_signature", "signature", "encrypted_content", "continuationToken", "continuation_token":
-				s := strings.TrimSpace(value.String())
-				found = s != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(s))
+			case "continuationToken", "continuation_token":
+				found = strings.TrimSpace(value.String()) != ""
 			case "request", "contents", "parts", "systemInstruction", "system_instruction", "messages", "content", "input", "reasoning", "reasoning_details", "tool_calls", "functionCall", "function_call", "functionResponse", "function_response", "extraContent", "extra_content", "google":
 				found = scan(value)
 			}

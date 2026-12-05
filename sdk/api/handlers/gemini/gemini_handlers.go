@@ -6,9 +6,13 @@
 package gemini
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // geminiSSEKeepAliveFrame is an empty SSE frame used for Gemini SSE heartbeats.
@@ -425,7 +430,7 @@ func (h *GeminiAPIHandler) forwardGeminiStream(c *gin.Context, flusher http.Flus
 			if errMsg.Error != nil && errMsg.Error.Error() != "" {
 				errText = errMsg.Error.Error()
 			}
-			body := buildGeminiErrorResponseBody(status, errText)
+			body := buildGeminiErrorResponseBodyWithError(status, errText, errMsg.Error)
 			if alt == "" {
 				// Emit a raw Google APIError JSON frame without "event: error" or "data:"
 				// wrapping so google.golang.org/genai's iterateResponseStream decodes it
@@ -498,15 +503,215 @@ func extractGeminiErrorMessage(raw, fallback string) string {
 	return fallback
 }
 
+// WriteErrorResponse formats Gemini/Antigravity cooldown and usage-limit errors
+// as Google RPC RESOURCE_EXHAUSTED responses carrying reset time metadata
+// compatible with google.golang.org/genai's APIError, delegating all other
+// errors to BaseAPIHandler.WriteErrorResponse.
+func (h *GeminiAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
+	if msg == nil || msg.DirectResponse || msg.Error == nil {
+		h.BaseAPIHandler.WriteErrorResponse(c, msg)
+		return
+	}
+	status := http.StatusInternalServerError
+	if msg.StatusCode > 0 {
+		status = msg.StatusCode
+	}
+	errText := http.StatusText(status)
+	if v := strings.TrimSpace(msg.Error.Error()); v != "" {
+		errText = v
+	}
+	body, ok := buildGeminiCooldownErrorResponseBody(status, errText, msg.Error)
+	if !ok {
+		h.BaseAPIHandler.WriteErrorResponse(c, msg)
+		return
+	}
+	for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
+		c.Writer.Header().Add("Retry-After", value)
+	}
+	if msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+		for key, values := range msg.Addon {
+			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
+				continue
+			}
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
+				continue
+			}
+			c.Writer.Header().Del(key)
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
+	handlers.WriteUsageLimitHeaders(c.Writer.Header(), msg.Error)
+	appendGeminiAPIResponse(c, body)
+	if !c.Writer.Written() {
+		c.Writer.Header().Set("Content-Type", "application/json")
+	}
+	c.Status(status)
+	_, _ = c.Writer.Write(body)
+}
+
+func appendGeminiAPIResponse(c *gin.Context, data []byte) {
+	if c == nil || len(data) == 0 {
+		return
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return
+	}
+	if existing, exists := c.Get("API_RESPONSE"); exists {
+		if existingBytes, ok := existing.([]byte); ok && len(existingBytes) > 0 {
+			if bytes.Contains(existingBytes, trimmed) {
+				return
+			}
+			var combined bytes.Buffer
+			combined.Grow(len(existingBytes) + 1 + len(trimmed))
+			combined.Write(existingBytes)
+			combined.WriteByte('\n')
+			combined.Write(trimmed)
+			c.Set("API_RESPONSE", combined.Bytes())
+			return
+		}
+	}
+	c.Set("API_RESPONSE", bytes.Clone(trimmed))
+}
+
+func buildGeminiCooldownErrorResponseBody(status int, errText string, err error) ([]byte, bool) {
+	if err == nil {
+		return nil, false
+	}
+	resetAt, isUsageLimit := coreauth.UsageLimitResetAt(err)
+	var cooldown interface{ IsModelCooldown() bool }
+	isModelCooldown := errors.As(err, &cooldown) && cooldown != nil && cooldown.IsModelCooldown()
+	if !isUsageLimit && !isModelCooldown {
+		return nil, false
+	}
+
+	now := time.Now().UTC()
+	var resetIn time.Duration
+	var resetTime time.Time
+	if isUsageLimit && !resetAt.IsZero() {
+		resetTime = resetAt.UTC()
+		resetIn = max(time.Until(resetTime).Round(time.Second), time.Second)
+	} else {
+		var rap interface{ RetryAfter() *time.Duration }
+		if errors.As(err, &rap) && rap != nil {
+			if d := rap.RetryAfter(); d != nil && *d > 0 {
+				resetIn = max(d.Round(time.Second), time.Second)
+			}
+		}
+		if resetIn <= 0 && ojson.Valid(errText) {
+			if secs := ojson.Get(errText, "error.reset_seconds").Int(); secs > 0 {
+				resetIn = time.Duration(secs) * time.Second
+			}
+		}
+		if resetIn <= 0 {
+			if ra := strings.TrimSpace(coreauth.SafeResponseHeaders(err).Get("Retry-After")); ra != "" {
+				if secs, errParse := strconv.ParseInt(ra, 10, 64); errParse == nil && secs > 0 {
+					resetIn = time.Duration(secs) * time.Second
+				}
+			}
+		}
+		if resetIn > 0 {
+			resetTime = now.Add(resetIn)
+		}
+	}
+
+	var model, provider string
+	if ojson.Valid(errText) {
+		root := ojson.Parse(errText)
+		model = strings.TrimSpace(root.Get("error.model").String())
+		provider = strings.TrimSpace(root.Get("error.provider").String())
+		if model == "" {
+			for _, detail := range root.Get("error.details").Array() {
+				if m := strings.TrimSpace(detail.Get("metadata.model").String()); m != "" {
+					model = m
+					break
+				}
+			}
+		}
+	}
+
+	var message string
+	if model != "" {
+		message = fmt.Sprintf("All credentials for model %s are cooling down", model)
+		if provider != "" {
+			message += " via provider " + provider
+		}
+	} else {
+		message = "All credentials are cooling down"
+		if provider != "" {
+			message += " via provider " + provider
+		}
+	}
+	if resetIn > 0 {
+		message = fmt.Sprintf("%s. Resets in %s.", message, resetIn)
+	}
+
+	reason := "RATE_LIMIT_EXCEEDED"
+	if isUsageLimit || resetIn >= 5*time.Minute {
+		reason = "QUOTA_EXHAUSTED"
+	}
+	metadata := map[string]any{}
+	if model != "" {
+		metadata["model"] = model
+	}
+	if resetIn > 0 {
+		metadata["quotaResetDelay"] = resetIn.String()
+		metadata["quotaResetTimeStamp"] = resetTime.Format(time.RFC3339)
+	}
+	details := []map[string]any{
+		{
+			"@type":    "type.googleapis.com/google.rpc.ErrorInfo",
+			"reason":   reason,
+			"domain":   "cloudcode-pa.googleapis.com",
+			"metadata": metadata,
+		},
+	}
+	if resetIn > 0 {
+		resetSeconds := int64(math.Ceil(resetIn.Seconds()))
+		if resetSeconds < 1 {
+			resetSeconds = 1
+		}
+		details = append(details, map[string]any{
+			"@type":      "type.googleapis.com/google.rpc.RetryInfo",
+			"retryDelay": fmt.Sprintf("%ds", resetSeconds),
+		})
+	}
+	if status <= 0 {
+		status = http.StatusTooManyRequests
+	}
+	payload, errMarshal := json.Marshal(geminiErrorResponse{
+		Error: &geminiErrorDetail{
+			Code:    status,
+			Message: message,
+			Status:  geminiRPCStatusFromHTTPStatus(status),
+			Details: details,
+		},
+	})
+	if errMarshal != nil {
+		return []byte(fmt.Sprintf(`{"error":{"code":%d,"message":%q,"status":%q}}`, status, message, geminiRPCStatusFromHTTPStatus(status))), true
+	}
+	return payload, true
+}
+
 // buildGeminiErrorResponseBody builds a compact single-line Google RPC error
 // JSON body compatible with google.golang.org/genai's APIError struct.
 func buildGeminiErrorResponseBody(status int, errText string) []byte {
+	return buildGeminiErrorResponseBodyWithError(status, errText, nil)
+}
+
+func buildGeminiErrorResponseBodyWithError(status int, errText string, err error) []byte {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
 	trimmed := strings.TrimSpace(errText)
 	if trimmed == "" {
 		trimmed = http.StatusText(status)
+	}
+	if body, ok := buildGeminiCooldownErrorResponseBody(status, trimmed, err); ok {
+		return body
 	}
 
 	if trimmed != "" && ojson.Valid(trimmed) {

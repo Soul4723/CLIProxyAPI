@@ -463,3 +463,33 @@ func isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx context.Context, auth *
 	}
 	return false
 }
+
+// antigravityCheckModelForRequest resolves the per-model cooldown state key for
+// an Antigravity candidate, accounting for thinking-level late variants (e.g.
+// gemini-4-neon -> gemini-4-neon-high). When a post-auth interceptor is
+// attached, pre-interceptor payload inference is skipped unless an upstream
+// attempt model has already been observed on this request.
+func antigravityCheckModelForRequest(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config) string {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") || len(auth.ModelStates) == 0 {
+		return checkModel
+	}
+	if observedModel := antigravityAttemptedModelForAuth(ctx, auth.ID); observedModel != "" {
+		return observedModel
+	}
+	if opts.RequestAfterAuthInterceptor != nil {
+		return checkModel
+	}
+	if requestedModel := antigravityRequestedTargetModel(ctx, auth, routeModel, checkModel, opts, cfg); requestedModel != "" {
+		return requestedModel
+	}
+	return checkModel
+}
+
+func (m *Manager) antigravityLateVariantSelectionRequired(ctx context.Context, auth *Auth, routeModel string, opts cliproxyexecutor.Options) bool {
+	if auth == nil || !isAntigravityAuth(auth) || len(auth.ModelStates) == 0 || opts.RequestAfterAuthInterceptor != nil {
+		return false
+	}
+	checkModel := m.selectionModelForAuth(auth, routeModel)
+	resolved := antigravityCheckModelForRequest(ctx, auth, routeModel, checkModel, opts, m.runtimeConfigSnapshot())
+	return resolved != "" && !sameCanonicalModelKey(resolved, checkModel)
+}

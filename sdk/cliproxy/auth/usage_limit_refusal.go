@@ -183,6 +183,11 @@ func quotaExhaustionCovers(quota QuotaState, deadline, now time.Time) bool {
 // Only explicit quota-exhaustion evidence tied to the blocking deadline
 // counts: a long or repeated generic 429 stays retryable.
 func (m *Manager) usageLimitRefusalForPool(providers []string, model string, eligibility authSelectionEligibility, pinnedAuthID string, now time.Time) *usageLimitRefusal {
+	refusal, _ := m.usageLimitRefusalForPoolWithOpts(nil, providers, model, cliproxyexecutor.Options{}, eligibility, pinnedAuthID, now)
+	return refusal
+}
+
+func (m *Manager) usageLimitRefusalForPoolWithOpts(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, eligibility authSelectionEligibility, pinnedAuthID string, now time.Time) (*usageLimitRefusal, string) {
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
 		if key := canonicalSchedulingProvider(provider); key != "" {
@@ -190,11 +195,14 @@ func (m *Manager) usageLimitRefusalForPool(providers []string, model string, eli
 		}
 	}
 	registryRef := registry.GetGlobalRegistry()
+	cfg := m.runtimeConfigSnapshot()
 	hasModel := strings.TrimSpace(model) != ""
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	requirePositiveWeight := selectorRequiresPositiveWeight(m.selector)
 	var refusal *usageLimitRefusal
+	var resolvedTargetModel string
+	resolvedTargetUniform := true
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (pinnedAuthID != "" && auth.ID != pinnedAuthID) || !eligibility.allows(auth, model) {
 			continue
@@ -215,10 +223,22 @@ func (m *Manager) usageLimitRefusalForPool(providers []string, model string, eli
 		}
 		candidate := usageLimitCandidate{auth: auth, selectionModel: model}
 		if hasModel {
-			candidate.selectionModel = m.selectionModelForAuth(auth, model)
-			upstreamModels, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(auth, model, false)
-			for _, upstreamModel := range upstreamModels {
-				candidate.stateModels = append(candidate.stateModels, m.stateModelForExecution(auth, model, upstreamModel, pooled))
+			baseSelection := m.selectionModelForAuth(auth, model)
+			effectiveSelection := antigravityCheckModelForRequest(ctx, auth, model, baseSelection, opts, cfg)
+			candidate.selectionModel = effectiveSelection
+			if !sameCanonicalModelKey(effectiveSelection, baseSelection) {
+				candidate.stateModels = []string{effectiveSelection}
+				if resolvedTargetModel == "" {
+					resolvedTargetModel = effectiveSelection
+				} else if !sameCanonicalModelKey(resolvedTargetModel, effectiveSelection) {
+					resolvedTargetUniform = false
+				}
+			} else {
+				resolvedTargetUniform = false
+				upstreamModels, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(auth, model, false)
+				for _, upstreamModel := range upstreamModels {
+					candidate.stateModels = append(candidate.stateModels, m.stateModelForExecution(auth, model, upstreamModel, pooled))
+				}
 			}
 		}
 		resetAt, window, ok, skip := candidateQuotaBlock(candidate, now)
@@ -226,16 +246,19 @@ func (m *Manager) usageLimitRefusalForPool(providers []string, model string, eli
 			continue
 		}
 		if !ok {
-			return nil
+			return nil, ""
 		}
 		if refusal == nil || resetAt.Before(refusal.resetAt) || (resetAt.Equal(refusal.resetAt) && refusal.windowMinutes == 0) {
 			refusal = &usageLimitRefusal{resetAt: resetAt, windowMinutes: window}
 		}
 	}
 	if refusal == nil || refusal.resetAt.Sub(now) <= usageLimitMinResetIn {
-		return nil
+		return nil, ""
 	}
-	return refusal
+	if !resolvedTargetUniform {
+		resolvedTargetModel = ""
+	}
+	return refusal, resolvedTargetModel
 }
 
 // selectorRequiresPositiveWeight reports whether selector, directly or as a
@@ -265,11 +288,14 @@ func (m *Manager) usageLimitResponseError(ctx context.Context, providers []strin
 		return nil
 	}
 	now := time.Now()
-	refusal := m.usageLimitRefusalForPool(providers, model, authSelectionEligibilityForRequest(ctx, opts), pinnedAuthIDFromMetadata(opts.Metadata), now)
+	refusal, resolvedTargetModel := m.usageLimitRefusalForPoolWithOpts(ctx, providers, model, opts, authSelectionEligibilityForRequest(ctx, opts), pinnedAuthIDFromMetadata(opts.Metadata), now)
 	if refusal == nil {
 		return nil
 	}
 	modelName, provider, cause := model, "", err
+	if resolvedTargetModel != "" {
+		modelName = resolvedTargetModel
+	}
 	if len(providers) == 1 {
 		provider = providers[0]
 	}
@@ -280,7 +306,10 @@ func (m *Manager) usageLimitResponseError(ctx context.Context, providers []strin
 		if cooldown.model != "" {
 			modelName = cooldown.model
 		}
-		provider, cause = cooldown.provider, cooldown.cause
+		if cooldown.provider != "" {
+			provider = cooldown.provider
+		}
+		cause = cooldown.cause
 	}
 	usageLimit := newModelCooldownErrorWithCause(modelName, provider, refusal.resetAt.Sub(now), cause)
 	usageLimit.usageLimit = refusal

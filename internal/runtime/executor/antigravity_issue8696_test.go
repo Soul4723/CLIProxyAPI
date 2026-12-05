@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -119,7 +120,9 @@ func TestIssue8696_AntigravityExecutorInSession401InvalidGrantPersistsAndFailsOv
 
 		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
 		if bound {
-			payload = []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"opaque-exec-bound-sig"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+			token := "opaque-exec-bound-token-" + name
+			cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(""), token, revokedID)
+			payload = []byte(`{"continuationToken":"` + token + `","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 		}
 		req := cliproxyexecutor.Request{
 			Model:   modelID,
