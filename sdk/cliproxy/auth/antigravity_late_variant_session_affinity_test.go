@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -676,6 +677,9 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 						Headers:         http.Header{"Session-Id": []string{"ag-observed-override-" + mode + "-" + executedVariant}},
 						SourceFormat:    sdktranslator.FormatGemini,
 						OriginalRequest: highThinkingBody,
+						RequestAfterAuthInterceptor: func(_ context.Context, _ cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+							return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+						},
 					}
 
 					// Turn 1: bind session to authA.
@@ -737,4 +741,142 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 			t.Fatalf("expected clean auth with empty ModelStates not to be quota-blocked")
 		}
 	})
+}
+
+func TestAntigravityLateVariantSelectionSkipsCooledAccountAndReportsUsageLimit(t *testing.T) {
+	const (
+		provider   = "antigravity"
+		routeModel = "gemini-4-hydrogen-xhigh"
+		targetHigh = "gemini-4-hydrogen-high"
+	)
+
+	manager, _, authA, authB := setupAntigravityLateVariantAffinityFixture(t, SessionAffinityRebindOnQuota)
+	ctx := context.Background()
+
+	var callsA, callsB int
+	manager.RegisterExecutor(scriptedFailoverExecutor{
+		provider: provider,
+		execute: func(attemptCtx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			cliproxyexecutor.SetUpstreamAttemptModel(attemptCtx, targetHigh)
+			switch auth.ID {
+			case authA.ID:
+				callsA++
+			case authB.ID:
+				callsB++
+			}
+			return cliproxyexecutor.Response{Payload: []byte(auth.ID)}, nil
+		},
+	})
+
+	highThinkingTurn1 := []byte(`{"contents":[{"role":"user","parts":[{"text":"turn 1"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+	highThinkingTurn2 := []byte(`{"contents":[{"role":"user","parts":[{"text":"turn 1"}]},{"role":"model","parts":[{"text":"thinking","thought":true,"thoughtSignature":"sig-account-a"},{"text":"answer"}]},{"role":"user","parts":[{"text":"turn 2"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+
+	opts1 := cliproxyexecutor.Options{
+		Headers:         http.Header{"Session-Id": []string{"ag-late-pool-reset-sess"}},
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: highThinkingTurn1,
+	}
+	resp, errExec := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: highThinkingTurn1}, opts1)
+	if errExec != nil || string(resp.Payload) != authA.ID {
+		t.Fatalf("turn 1 Execute = (%q, %v), want %q", string(resp.Payload), errExec, authA.ID)
+	}
+	if callsA != 1 || callsB != 0 {
+		t.Fatalf("turn 1 calls = (A=%d, B=%d), want (1, 0)", callsA, callsB)
+	}
+
+	// Cool authA on late variant targetHigh with explicit quota exhaustion (3h40m39s).
+	retryA := 3*time.Hour + 40*time.Minute + 39*time.Second
+	coolCtxA := manager.newUpstreamAttemptContext(ctx)
+	cliproxyexecutor.SetUpstreamAttemptModel(coolCtxA, targetHigh)
+	manager.MarkResult(coolCtxA, Result{
+		AuthID:         authA.ID,
+		Provider:       provider,
+		Model:          routeModel,
+		RouteModel:     routeModel,
+		Success:        false,
+		RetryAfter:     &retryA,
+		QuotaExhausted: true,
+		Error:          &Error{HTTPStatus: http.StatusTooManyRequests, Message: "Individual quota reached. Resets in 3h40m39s."},
+	})
+
+	// Turn 2 includes thoughtSignature and requests HIGH: selection must skip cooled authA
+	// directly without wasting an upstream attempt on authA and route straight to authB.
+	opts2 := cliproxyexecutor.Options{
+		Headers:         http.Header{"Session-Id": []string{"ag-late-pool-reset-sess"}},
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: highThinkingTurn2,
+	}
+	resp, errExec = manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: highThinkingTurn2}, opts2)
+	if errExec != nil || string(resp.Payload) != authB.ID {
+		t.Fatalf("turn 2 Execute = (%q, %v), want direct failover to %q", string(resp.Payload), errExec, authB.ID)
+	}
+	if callsA != 1 || callsB != 1 {
+		t.Fatalf("turn 2 calls = (A=%d, B=%d), want authA untouched (1, 1)", callsA, callsB)
+	}
+
+	// Cool authB on targetHigh with an earlier reset (1h30m).
+	retryB := 90 * time.Minute
+	coolCtxB := manager.newUpstreamAttemptContext(ctx)
+	cliproxyexecutor.SetUpstreamAttemptModel(coolCtxB, targetHigh)
+	manager.MarkResult(coolCtxB, Result{
+		AuthID:         authB.ID,
+		Provider:       provider,
+		Model:          routeModel,
+		RouteModel:     routeModel,
+		Success:        false,
+		RetryAfter:     &retryB,
+		QuotaExhausted: true,
+		Error:          &Error{HTTPStatus: http.StatusTooManyRequests, Message: "Individual quota reached. Resets in 1h30m0s."},
+	})
+
+	// Turn 3 (standard cooldown mode): all credentials cooled on targetHigh -> 429 with earliest reset (~90m).
+	_, errCooldown := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: highThinkingTurn2}, opts2)
+	if errCooldown == nil {
+		t.Fatal("turn 3 Execute = nil, want 429 cooldown error")
+	}
+	if callsA != 1 || callsB != 1 {
+		t.Fatalf("turn 3 calls = (A=%d, B=%d), want 0 new upstream calls", callsA, callsB)
+	}
+	var statusCarrier interface{ StatusCode() int }
+	if !errors.As(errCooldown, &statusCarrier) || statusCarrier.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("turn 3 status = %v, want 429", errCooldown)
+	}
+	var retryCarrier interface{ RetryAfter() *time.Duration }
+	if !errors.As(errCooldown, &retryCarrier) || retryCarrier.RetryAfter() == nil {
+		t.Fatalf("turn 3 missing RetryAfter on late-variant cooldown error: %v", errCooldown)
+	}
+	if d := *retryCarrier.RetryAfter(); d < 88*time.Minute || d > 91*time.Minute {
+		t.Fatalf("turn 3 RetryAfter = %v, want earliest pool reset (~90m)", d)
+	}
+	if !strings.Contains(errCooldown.Error(), targetHigh) {
+		t.Fatalf("turn 3 error = %q, want resolved late variant %q", errCooldown.Error(), targetHigh)
+	}
+
+	// Turn 4 (quota-response-mode: usage-limit): refuses with usage_limit_reached, X-Should-Retry: false, and earliest reset.
+	SetQuotaCooldownResponseMode("usage-limit")
+	t.Cleanup(func() { SetQuotaCooldownResponseMode("") })
+	_, errUsageLimit := manager.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: routeModel, Payload: highThinkingTurn2}, opts2)
+	if errUsageLimit == nil {
+		t.Fatal("turn 4 Execute = nil, want usage-limit refusal")
+	}
+	if !IsUsageLimitReachedError(errUsageLimit) {
+		t.Fatalf("turn 4 error = %T (%v), want usage-limit refusal", errUsageLimit, errUsageLimit)
+	}
+	var cooldownErr *modelCooldownError
+	if !errors.As(errUsageLimit, &cooldownErr) || cooldownErr == nil {
+		t.Fatalf("turn 4 error missing *modelCooldownError: %T (%v)", errUsageLimit, errUsageLimit)
+	}
+	if got := cooldownErr.Headers().Get("X-Should-Retry"); got != "false" {
+		t.Fatalf("turn 4 X-Should-Retry = %q, want false", got)
+	}
+	if got := cooldownErr.Headers().Get("Retry-After"); got != "" {
+		t.Fatalf("turn 4 Retry-After = %q, want empty in usage-limit mode", got)
+	}
+	resetAt, okReset := UsageLimitResetAt(errUsageLimit)
+	if !okReset {
+		t.Fatalf("turn 4 UsageLimitResetAt missing on %v", errUsageLimit)
+	}
+	if got := time.Until(resetAt); got < 88*time.Minute || got > 91*time.Minute {
+		t.Fatalf("turn 4 reset in %v, want ~90m", got)
+	}
 }

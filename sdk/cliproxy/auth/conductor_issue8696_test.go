@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // antigravityOAuthRefreshStatusErr mirrors production newAntigravityOAuthStatusErr
@@ -521,7 +522,7 @@ func TestIssue8696_AntigravityRevokedGrantDoesNotBlockSiblingFailover(t *testing
 		}
 	})
 
-	t.Run("bound_request_with_thought_signature_still_blocks_sibling_replay_on_revoked_refresh", func(t *testing.T) {
+	t.Run("bound_request_with_continuation_token_still_blocks_sibling_replay_on_revoked_refresh", func(t *testing.T) {
 		const model = "gemini-2.5-pro-8696-401-bound"
 		var revokedExecCalls atomic.Int32
 		var healthyExecCalls atomic.Int32
@@ -573,9 +574,11 @@ func TestIssue8696_AntigravityRevokedGrantDoesNotBlockSiblingFailover(t *testing
 			}
 		}
 
+		const boundToken = "opaque-private-continuation-8696"
+		cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(""), boundToken, "ag-8696-bound-a-revoked")
 		boundReq := cliproxyexecutor.Request{
 			Model:   model,
-			Payload: []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"opaque-private-signature"}]}]}`),
+			Payload: []byte(`{"continuationToken":"` + boundToken + `","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`),
 		}
 		_, errBound := manager.Execute(context.Background(), []string{"antigravity"}, boundReq, cliproxyexecutor.Options{})
 		if errBound == nil {

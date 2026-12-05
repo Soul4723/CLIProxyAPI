@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
+	reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
 	rePartialJSONRetryDelayField = regexp.MustCompile(`"(?:retryDelay|retry_delay|quotaResetDelay|quota_reset_delay)"\s*:\s*"([^"\\]+)"`)
 )
 
@@ -73,6 +73,9 @@ func ParseRetryDelay(errorBody []byte) (*time.Duration, error) {
 // explicit 0-second hints) when the body carries no retry delay hint.
 func ParseRetryDelayWithHeaders(headers http.Header, errorBody []byte, now time.Time) (*time.Duration, error) {
 	if delay, errParse := ParseRetryDelay(errorBody); errParse == nil && delay != nil {
+		return delay, nil
+	}
+	if delay := parseGoogleQuotaResetTimestamp(errorBody, now); delay != nil {
 		return delay, nil
 	}
 	if delay := parseRetryAfterHeaderDuration(headers, now, true); delay != nil {
@@ -440,6 +443,44 @@ func parseGoogleStructuredRetryDelay(errorBody []byte, allowZero bool) *time.Dur
 		}
 		if duration, ok := parseStructuredRetryDelayField(detail, allowZero, "metadata.quotaResetDelay", "metadata.quota_reset_delay"); ok {
 			return &duration
+		}
+	}
+	return nil
+}
+
+func parseGoogleQuotaResetTimestamp(errorBody []byte, now time.Time) *time.Duration {
+	if len(errorBody) == 0 || now.IsZero() {
+		return nil
+	}
+	unwrapped := UnwrapGoogleRPCErrorObjectBytes(errorBody)
+	var details ojson.Result
+	for _, path := range []string{"error.details", "response.error.details", "0.error.details", "0.response.error.details"} {
+		candidate := ojson.GetBytesNoCopy(unwrapped, path)
+		if candidate.Exists() && candidate.IsArray() {
+			details = candidate
+			break
+		}
+	}
+	if !details.Exists() || !details.IsArray() {
+		return nil
+	}
+	for _, detail := range details.Array() {
+		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
+			continue
+		}
+		for _, field := range []string{"metadata.quotaResetTimeStamp", "metadata.quota_reset_timestamp", "metadata.quotaResetTimestamp"} {
+			raw := strings.TrimSpace(detail.Get(field).String())
+			if raw == "" {
+				continue
+			}
+			ts, errParse := time.Parse(time.RFC3339Nano, raw)
+			if errParse != nil {
+				ts, errParse = time.Parse(time.RFC3339, raw)
+			}
+			if errParse == nil && ts.After(now) {
+				delay := ts.Sub(now)
+				return &delay
+			}
 		}
 	}
 	return nil

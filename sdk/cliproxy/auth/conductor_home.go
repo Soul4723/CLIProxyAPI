@@ -2928,6 +2928,9 @@ func isAntigravityCreditsEligibleAttemptError(err error) bool {
 		retryAfter := retryAfterFromError(err)
 		var cooldownErr *modelCooldownError
 		if errors.As(err, &cooldownErr) && cooldownErr != nil {
+			if cause := cooldownErr.Unwrap(); statusCodeFromError(cause) == http.StatusServiceUnavailable {
+				return isAntigravityCreditsCapacity503(cause)
+			}
 			retryAfter = retryAfterFromError(cooldownErr.Unwrap())
 		}
 		return isAntigravityCreditsQuota429(err, retryAfter)
@@ -2979,6 +2982,9 @@ func shouldAttemptAntigravityCreditsFallbackForProvider(m *Manager, provider str
 			// any hint carried by the underlying cause so credits admission uses the
 			// stored upstream hint instead of mistaking final countdown minutes for a
 			// short transient rate limit.
+			if cause := cooldownErr.Unwrap(); statusCodeFromError(cause) == http.StatusServiceUnavailable {
+				return isAntigravityCreditsCapacity503(cause)
+			}
 			retryAfter = retryAfterFromError(cooldownErr.Unwrap())
 		}
 		return isAntigravityCreditsQuota429(lastErr, retryAfter)

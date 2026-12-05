@@ -11,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 type issue8745ResultHook struct {
@@ -118,7 +119,8 @@ func (e *issue8745Executor) snapshot() (firstID string, execCalls, prepareCalls 
 
 func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-bound-1"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"continuationToken":"token-bound-1","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
+	thoughtSigPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-multi-turn-1"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
 	unboundPayload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
 
 	err503 := &Error{
@@ -220,6 +222,15 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 			wantSuccess:    true,
 			wantSiblingRun: true,
 		},
+		{
+			name:           "thought_signature_allows_ordinary_failover",
+			useAffinity:    true,
+			failCount:      10,
+			failErr:        err503,
+			payload:        thoughtSigPayload,
+			wantSuccess:    true,
+			wantSiblingRun: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -270,9 +281,15 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 						}
 					}
 
-					req := cliproxyexecutor.Request{Model: model, Payload: tc.payload}
+					payload := tc.payload
+					if string(payload) == string(boundPayload) {
+						tok := "issue8745-bound-" + tc.name + "-" + op.name
+						cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(""), tok, ids[0])
+						payload = []byte(`{"continuationToken":"` + tok + `","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
+					}
+					req := cliproxyexecutor.Request{Model: model, Payload: payload}
 					opts := cliproxyexecutor.Options{
-						OriginalRequest: tc.payload,
+						OriginalRequest: payload,
 						Headers:         http.Header{"X-Session-Id": {"session-" + tc.name + "-" + op.name}},
 					}
 					errRun := op.run(t.Context(), m, req, opts)
@@ -339,7 +356,7 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 
 func TestIssue8745_PrepareReplayErrorDoesNotMarkResultOrMaskPriorUpstreamError(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-cross-provider"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	errOpenAI503 := &Error{
 		Code:       "service_unavailable",
 		Message:    "openai upstream 503",
@@ -433,7 +450,7 @@ func TestIssue8745_PrepareReplayErrorDoesNotMarkResultOrMaskPriorUpstreamError(t
 			m.MarkResult(t.Context(), Result{AuthID: openaiID, Provider: "openai", Model: model, Success: true})
 			req := cliproxyexecutor.Request{Model: model, Payload: boundPayload}
 			opts := cliproxyexecutor.Options{OriginalRequest: boundPayload}
-			errRun := op.run(t.Context(), req, opts)
+			errRun := op.run(withRequestAttemptedAuths(t.Context()), req, opts)
 			if errRun == nil {
 				t.Fatal("expected error, got nil")
 			}
@@ -462,7 +479,7 @@ func TestIssue8745_PrepareReplayErrorDoesNotMarkResultOrMaskPriorUpstreamError(t
 
 func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-later-round-replay"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"continuationToken":"token-later-round-replay","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	err503 := &Error{
 		Code:       "service_unavailable",
 		Message:    "No capacity available",
@@ -545,8 +562,12 @@ func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing
 				}
 			}
 
-			req := cliproxyexecutor.Request{Model: model, Payload: boundPayload}
-			opts := cliproxyexecutor.Options{OriginalRequest: boundPayload}
+			_ = boundPayload
+			tok := "issue8745-later-round-" + op.name
+			cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(""), tok, idA)
+			payload := []byte(`{"continuationToken":"` + tok + `","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			opts := cliproxyexecutor.Options{OriginalRequest: payload}
 			errRun := op.run(t.Context(), m, req, opts)
 			if errRun == nil {
 				t.Fatal("expected error, got nil")
@@ -575,7 +596,7 @@ func TestIssue8745_LaterRoundPrepareReplayPreservesPriorUpstreamError(t *testing
 
 func TestIssue8745_HomeNextRoundUnavailablePinnedAuthPreservesPriorUpstreamError(t *testing.T) {
 	const model = "gemini-2.5-pro"
-	boundPayload := []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"sig-home-round1-unavail"}]},{"role":"user","parts":[{"text":"continue"}]}]}`)
+	boundPayload := []byte(`{"continuationToken":"token-home-round1-unavail","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
 	err503 := &Error{
 		Code:       "service_unavailable",
 		Message:    "No capacity available",
@@ -657,8 +678,12 @@ func TestIssue8745_HomeNextRoundUnavailablePinnedAuthPreservesPriorUpstreamError
 			m.PublishHomeDispatch(disp, executionregistry.New(), 1)
 			m.RegisterExecutor(exec)
 
-			req := cliproxyexecutor.Request{Model: model, Payload: boundPayload}
-			opts := cliproxyexecutor.Options{OriginalRequest: boundPayload}
+			_ = boundPayload
+			tok := "issue8745-home-round1-" + op.name
+			cliproxysession.RememberAntigravityContinuationAuth(cliproxysession.AntigravityContinuationCallerScope(""), tok, authA.ID)
+			payload := []byte(`{"continuationToken":"` + tok + `","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			opts := cliproxyexecutor.Options{OriginalRequest: payload}
 			errRun := op.run(t.Context(), m, req, opts)
 			if errRun == nil {
 				t.Fatal("expected error, got nil")

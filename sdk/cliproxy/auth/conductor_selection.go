@@ -1003,16 +1003,39 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 }
 
 func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, auths []*Auth, provider, routeModel string, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
+	return m.availableAuthsForRouteModelForRequestOpts(ctx, auths, provider, routeModel, cliproxyexecutor.Options{}, now, allPriorities, clientHeaders...)
+}
+
+func (m *Manager) availableAuthsForRouteModelForRequestOpts(ctx context.Context, auths []*Auth, provider, routeModel string, opts cliproxyexecutor.Options, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
 
+	cfg := m.runtimeConfigSnapshot()
+	checkModelForCandidate := func(candidate *Auth) string {
+		baseCheckModel := m.selectionModelForAuth(candidate, routeModel)
+		return antigravityCheckModelForRequest(ctx, candidate, routeModel, baseCheckModel, opts, cfg)
+	}
+
 	availableByPriority := make(map[int][]*Auth)
 	cooldownCount := 0
+	timedBlockCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
+	var resolvedLateVariant string
+	uniformLateVariant := true
 	for _, candidate := range auths {
-		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		baseCheckModel := m.selectionModelForAuth(candidate, routeModel)
+		checkModel := antigravityCheckModelForRequest(ctx, candidate, routeModel, baseCheckModel, opts, cfg)
+		if !sameCanonicalModelKey(checkModel, baseCheckModel) {
+			if resolvedLateVariant == "" {
+				resolvedLateVariant = checkModel
+			} else if !sameCanonicalModelKey(resolvedLateVariant, checkModel) {
+				uniformLateVariant = false
+			}
+		} else {
+			uniformLateVariant = false
+		}
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
 		if !blocked {
 			priority := authPriority(candidate)
@@ -1022,8 +1045,11 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 		if reason == blockReasonCooldown {
 			cooldownCount++
 		}
-		if reason != blockReasonDisabled && next.After(now) && (earliest.IsZero() || next.Before(earliest)) {
-			earliest = next
+		if reason != blockReasonDisabled && next.After(now) {
+			timedBlockCount++
+			if earliest.IsZero() || next.Before(earliest) {
+				earliest = next
+			}
 		}
 		if hasUnauthorizedAuthFailure(candidate) {
 			unauthorizedCount++
@@ -1031,11 +1057,9 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	}
 
 	if len(availableByPriority) == 0 {
-		lastCandidateErr := latestCandidateErrorForModel(auths, func(candidate *Auth) string {
-			return m.selectionModelForAuth(candidate, routeModel)
-		})
+		lastCandidateErr := latestCandidateErrorForModel(auths, checkModelForCandidate)
 
-		if cooldownCount == len(auths) && !earliest.IsZero() {
+		if (cooldownCount == len(auths) || (uniformLateVariant && resolvedLateVariant != "" && timedBlockCount == len(auths) && unauthorizedCount == 0)) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
 				providerForError = ""
@@ -1044,10 +1068,16 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			if resetIn < 0 {
 				resetIn = 0
 			}
-			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(candidate *Auth) string {
-				return m.selectionModelForAuth(candidate, routeModel)
-			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, checkModelForCandidate, now, clientHeaders...)
+			modelForError := routeModel
+			if uniformLateVariant && resolvedLateVariant != "" {
+				modelForError = resolvedLateVariant
+			}
+			cooldownErr := newModelCooldownErrorForCandidates(modelForError, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+			if uniformLateVariant && resolvedLateVariant != "" {
+				return nil, &trustedRetryAfterError{cause: cooldownErr, deadline: earliest}
+			}
+			return nil, cooldownErr
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
@@ -1072,6 +1102,10 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 // unless session affinity or an across-priorities scheduler is active, in which case the selector
 // or scheduler additionally receives lower priority tiers.
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
+	return m.availableAuthsForSelectorWithOpts(ctx, selector, auths, provider, routeModel, cliproxyexecutor.Options{}, now, schedulerAcross, clientHeaders...)
+}
+
+func (m *Manager) availableAuthsForSelectorWithOpts(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, opts cliproxyexecutor.Options, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
@@ -1080,7 +1114,7 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	}
 
 	if !sessionAffinity && !schedulerAcross {
-		priorityAuths, err = m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, false, clientHeaders...)
+		priorityAuths, err = m.availableAuthsForRouteModelForRequestOpts(ctx, auths, provider, routeModel, opts, now, false, clientHeaders...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1090,7 +1124,7 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 
 	// One availability pass and one clone pass serve both lists: the highest priority tier is a
 	// subset of the across-priority candidates, so it is narrowed from the same cloned auths.
-	allAuths, errAcross := m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, true, clientHeaders...)
+	allAuths, errAcross := m.availableAuthsForRouteModelForRequestOpts(ctx, auths, provider, routeModel, opts, now, true, clientHeaders...)
 	if errAcross != nil {
 		return nil, nil, errAcross
 	}
@@ -1799,6 +1833,10 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
 }
 
 func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context, providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, clientHeaders ...http.Header) (time.Duration, bool) {
+	return m.closestCooldownWaitWithAttemptedForRequestOpts(ctx, providers, model, cliproxyexecutor.Options{}, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, clientHeaders...)
+}
+
+func (m *Manager) closestCooldownWaitWithAttemptedForRequestOpts(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int, status int, attempted map[string]struct{}, clientHeaders ...http.Header) (time.Duration, bool) {
 	if m == nil || len(providers) == 0 {
 		return 0, false
 	}
@@ -1815,6 +1853,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		providerSet[key] = struct{}{}
 	}
 	registryRef := registry.GetGlobalRegistry()
+	cfg := m.runtimeConfigSnapshot()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var (
@@ -1847,7 +1886,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		}
 		checkModel := model
 		if strings.TrimSpace(model) != "" {
-			checkModel = m.selectionModelForAuth(auth, model)
+			checkModel = antigravityCheckModelForRequest(ctx, auth, model, m.selectionModelForAuth(auth, model), opts, cfg)
 		}
 		retryEligible, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...)
 		if !retryEligible {
@@ -2056,7 +2095,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if !isRequestRetryRoundError(err) || !m.retryAllowedForRequest(ctx, attempt, providers, model, eligibility, pinnedAuthID, defaultRequestRetry, opts.Headers) {
 		return 0, false
 	}
-	wait, found := m.closestCooldownWaitWithAttemptedForRequest(ctx, providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, opts.Headers)
+	wait, found := m.closestCooldownWaitWithAttemptedForRequestOpts(ctx, providers, model, opts, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted, opts.Headers)
 	if found {
 		if wait > 0 && (maxWait <= 0 || wait > maxWait) {
 			return 0, false
@@ -2657,7 +2696,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		errAvailable  error
 	)
 	if len(candidates) > 0 {
-		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, now, schedulerAcross, opts.Headers)
+		available, selectorAuths, errAvailable = m.availableAuthsForSelectorWithOpts(ctx, selector, candidates, provider, model, opts, now, schedulerAcross, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
 			m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
@@ -2666,7 +2705,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	var accountingAuths []*Auth
 	if trackPinnedAccounting && len(candidates) > 0 && errAvailable == nil {
-		fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, provider, model, now, true, opts.Headers)
+		fullAvailable, _, errAccounting := m.availableAuthsForSelectorWithOpts(ctx, selector, accountingCandidates, provider, model, opts, now, true, opts.Headers)
 		if errAccounting != nil {
 			m.mu.RUnlock()
 			return nil, nil, errAccounting
@@ -2700,14 +2739,14 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			}
 			now = time.Now()
 			m.mu.RLock()
-			_, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, provider, model, now, schedulerAcross, opts.Headers)
+			_, selectorAuths, errAvailable = m.availableAuthsForSelectorWithOpts(ctx, selector, candidates, provider, model, opts, now, schedulerAcross, opts.Headers)
 			if errAvailable != nil {
 				m.mu.RUnlock()
 				m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, effectiveTried, errAvailable)
 				return nil, nil, errAvailable
 			}
 			if trackPinnedAccounting {
-				fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, provider, model, now, true, opts.Headers)
+				fullAvailable, _, errAccounting := m.availableAuthsForSelectorWithOpts(ctx, selector, accountingCandidates, provider, model, opts, now, true, opts.Headers)
 				if errAccounting != nil {
 					m.mu.RUnlock()
 					return nil, nil, errAccounting
@@ -2966,7 +3005,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 			if _, used := tried[candidate.ID]; used {
 				continue
 			}
-			if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) {
+			if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) || m.antigravityLateVariantSelectionRequired(ctx, candidate, model, opts) {
 				m.mu.RUnlock()
 				return m.pickNextLegacy(ctx, provider, model, opts, tried)
 			}
@@ -3063,7 +3102,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	if len(candidates) == 0 {
 		return false
 	}
-	available, _, errAvailable := m.availableAuthsForSelector(ctx, m.selector, candidates, "mixed", model, time.Now(), false, opts.Headers)
+	available, _, errAvailable := m.availableAuthsForSelectorWithOpts(ctx, m.selector, candidates, "mixed", model, opts, time.Now(), false, opts.Headers)
 	return errAvailable == nil && len(available) > 0
 }
 
@@ -3173,7 +3212,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		errAvailable  error
 	)
 	if len(candidates) > 0 {
-		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+		available, selectorAuths, errAvailable = m.availableAuthsForSelectorWithOpts(ctx, selector, candidates, "mixed", model, opts, now, schedulerAcross, opts.Headers)
 		if errAvailable != nil && !canInspectUnavailableAffinity {
 			m.mu.RUnlock()
 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
@@ -3182,7 +3221,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	var accountingAuths []*Auth
 	if trackPinnedAccounting && len(candidates) > 0 && errAvailable == nil {
-		fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, "mixed", model, now, true, opts.Headers)
+		fullAvailable, _, errAccounting := m.availableAuthsForSelectorWithOpts(ctx, selector, accountingCandidates, "mixed", model, opts, now, true, opts.Headers)
 		if errAccounting != nil {
 			m.mu.RUnlock()
 			return nil, nil, "", errAccounting
@@ -3216,14 +3255,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			}
 			now = time.Now()
 			m.mu.RLock()
-			_, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+			_, selectorAuths, errAvailable = m.availableAuthsForSelectorWithOpts(ctx, selector, candidates, "mixed", model, opts, now, schedulerAcross, opts.Headers)
 			if errAvailable != nil {
 				m.mu.RUnlock()
 				m.warnLogAuthUnavailable(ctx, providers, model, opts, effectiveTried, errAvailable)
 				return nil, nil, "", errAvailable
 			}
 			if trackPinnedAccounting {
-				fullAvailable, _, errAccounting := m.availableAuthsForSelector(ctx, selector, accountingCandidates, "mixed", model, now, true, opts.Headers)
+				fullAvailable, _, errAccounting := m.availableAuthsForSelectorWithOpts(ctx, selector, accountingCandidates, "mixed", model, opts, now, true, opts.Headers)
 				if errAccounting != nil {
 					m.mu.RUnlock()
 					return nil, nil, "", errAccounting
@@ -3355,7 +3394,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 			if _, used := tried[candidate.ID]; used {
 				continue
 			}
-			if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) {
+			if m.routeAwareSelectionRequired(candidate, model) || requestAwareCredSelectionRequired(ctx, candidate, opts.Headers) || m.antigravityLateVariantSelectionRequired(ctx, candidate, model, opts) {
 				m.mu.RUnlock()
 				return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 			}
@@ -3549,7 +3588,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		if isOther {
 			snap.otherCandidates++
 		}
-		checkModel := m.selectionModelForAuth(candidate, model)
+		checkModel := antigravityCheckModelForRequest(ctx, candidate, model, m.selectionModelForAuth(candidate, model), opts, m.runtimeConfigSnapshot())
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
 		if !blocked {
 			snap.hasUnblocked = true
@@ -3778,7 +3817,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 			continue
 		}
 		totalCandidates++
-		checkModel := m.selectionModelForAuth(candidate, model)
+		checkModel := antigravityCheckModelForRequest(ctx, candidate, model, m.selectionModelForAuth(candidate, model), opts, m.runtimeConfigSnapshot())
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
 		if blocked && reason == blockReasonCooldown {
 			coolingSummaries = append(coolingSummaries, authCoolingSummary(candidate, checkModel, next, now))

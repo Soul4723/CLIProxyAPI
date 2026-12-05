@@ -144,33 +144,44 @@ func TestAntigravityRequestAllowsOrdinaryFailoverButLocksOnUnauthorized(t *testi
 	a := &Auth{ID: "a", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-a", "access_token": "access-a"}}
 	b := &Auth{ID: "b", Provider: "antigravity", Metadata: map[string]any{"refresh_token": "grant-b"}}
 	plain := cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"signature":"ordinary tool data"}}}]}]}`)}
-	signed := cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"private"}]}]}`)}
-	for _, req := range []cliproxyexecutor.Request{plain, signed} {
-		ctx := withAntigravityRequestCredentialTracking(t.Context(), req, cliproxyexecutor.Options{})
-		if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
-			t.Fatal(err)
-		}
-		if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); (err != nil) != (string(req.Payload) == string(signed.Payload)) {
-			t.Fatalf("unexpected retry decision: %v", err)
-		}
-		lockAntigravityRequestAfterUnauthorized(ctx, a.Provider, &Error{HTTPStatus: http.StatusUnauthorized})
-		if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
-			t.Fatalf("unauthorized attempt could switch accounts: %v", err)
-		}
-		refreshed := a.Clone()
-		refreshed.Metadata["refresh_token"] = "rotated-a"
-		refreshed.Metadata["access_token"] = "renewed-a"
-		if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); !isRequestStopError(err) {
-			t.Fatalf("unproven replacement was accepted: %v", err)
-		}
-		RecordAntigravityOAuthRefresh(a, refreshed)
-		if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); err != nil {
-			t.Fatalf("verified same-account refresh was rejected: %v", err)
-		}
-		refreshed.Attributes = map[string]string{"base_url": "https://other.example"}
-		if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); !isRequestStopError(err) {
-			t.Fatalf("OAuth renewal allowed a route replacement: %v", err)
-		}
+	thoughtSigned := cliproxyexecutor.Request{Payload: []byte(`{"contents":[{"role":"model","parts":[{"thoughtSignature":"private"}]}]}`)}
+	bound := cliproxyexecutor.Request{Payload: []byte(`{"continuationToken":"bound-continuation","contents":[{"role":"user","parts":[{"text":"continue"}]}]}`)}
+	for _, tc := range []struct {
+		name      string
+		req       cliproxyexecutor.Request
+		wantBound bool
+	}{
+		{name: "plain", req: plain, wantBound: false},
+		{name: "thought_signature_allows_failover", req: thoughtSigned, wantBound: false},
+		{name: "continuation_token_bound", req: bound, wantBound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withAntigravityRequestCredentialTracking(t.Context(), tc.req, cliproxyexecutor.Options{})
+			if err := verifyAntigravityRequestCredential(ctx, a.Provider, a, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); (err != nil) != tc.wantBound {
+				t.Fatalf("unexpected retry decision: err=%v wantBound=%v", err, tc.wantBound)
+			}
+			lockAntigravityRequestAfterUnauthorized(ctx, a.Provider, &Error{HTTPStatus: http.StatusUnauthorized})
+			if err := verifyAntigravityRequestCredential(ctx, b.Provider, b, false); !isRequestStopError(err) {
+				t.Fatalf("unauthorized attempt could switch accounts: %v", err)
+			}
+			refreshed := a.Clone()
+			refreshed.Metadata["refresh_token"] = "rotated-a"
+			refreshed.Metadata["access_token"] = "renewed-a"
+			if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); !isRequestStopError(err) {
+				t.Fatalf("unproven replacement was accepted: %v", err)
+			}
+			RecordAntigravityOAuthRefresh(a, refreshed)
+			if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); err != nil {
+				t.Fatalf("verified same-account refresh was rejected: %v", err)
+			}
+			refreshed.Attributes = map[string]string{"base_url": "https://other.example"}
+			if err := verifyPreparedAntigravityCredential(ctx, a.Provider, a, refreshed); !isRequestStopError(err) {
+				t.Fatalf("OAuth renewal allowed a route replacement: %v", err)
+			}
+		})
 	}
 }
 

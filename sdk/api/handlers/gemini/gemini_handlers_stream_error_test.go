@@ -435,3 +435,169 @@ func TestGeminiStreamGenerateContentPostThoughtMalformedFunctionCallThroughAntig
 		t.Fatalf("APIError = %+v, want 502 UNAVAILABLE containing MALFORMED_FUNCTION_CALL", apiErrors[0])
 	}
 }
+
+type noopGeminiAntigravityExecutor struct{}
+
+func (*noopGeminiAntigravityExecutor) Identifier() string { return "antigravity" }
+func (*noopGeminiAntigravityExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, errors.New("unexpected upstream call while cooled")
+}
+func (*noopGeminiAntigravityExecutor) ExecuteStream(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	return nil, errors.New("unexpected upstream stream while cooled")
+}
+func (*noopGeminiAntigravityExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	return auth, nil
+}
+func (*noopGeminiAntigravityExecutor) CountTokens(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, errors.New("unexpected countTokens while cooled")
+}
+func (*noopGeminiAntigravityExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestGeminiAPIHandlerReportsResetTimeForAntigravityCooldownAndUsageLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const modelID = "gemini-4-neon-reset-test"
+
+	for _, tc := range []struct {
+		name         string
+		action       string
+		responseMode string
+		cooldownFor  time.Duration
+		wantReason   string
+		wantNoRetry  bool
+	}{
+		{
+			name:         "stream_short_rate_limit_google_rpc_reset_details",
+			action:       ":streamGenerateContent?alt=sse",
+			responseMode: "",
+			cooldownFor:  45 * time.Second,
+			wantReason:   "RATE_LIMIT_EXCEEDED",
+			wantNoRetry:  false,
+		},
+		{
+			name:         "stream_long_quota_cooldown_google_rpc_reset_details",
+			action:       ":streamGenerateContent?alt=sse",
+			responseMode: "",
+			cooldownFor:  3*time.Hour + 40*time.Minute + 39*time.Second,
+			wantReason:   "QUOTA_EXHAUSTED",
+			wantNoRetry:  false,
+		},
+		{
+			name:         "generate_usage_limit_google_rpc_reset_details",
+			action:       ":generateContent",
+			responseMode: "usage-limit",
+			cooldownFor:  3*time.Hour + 40*time.Minute + 39*time.Second,
+			wantReason:   "QUOTA_EXHAUSTED",
+			wantNoRetry:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coreauth.SetQuotaCooldownResponseMode(tc.responseMode)
+			t.Cleanup(func() { coreauth.SetQuotaCooldownResponseMode("") })
+			cfg := &config.Config{}
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(&noopGeminiAntigravityExecutor{})
+
+			authID := "ag-gemini-reset-" + tc.name
+			recoverAt := time.Now().Add(tc.cooldownFor)
+			auth := &coreauth.Auth{
+				ID:       authID,
+				Provider: "antigravity",
+				Status:   coreauth.StatusActive,
+				ModelStates: map[string]*coreauth.ModelState{
+					modelID: {
+						Status:         coreauth.StatusActive,
+						Unavailable:    true,
+						NextRetryAfter: recoverAt,
+						Quota: coreauth.QuotaState{
+							Exceeded:      true,
+							Reason:        "quota",
+							NextRecoverAt: recoverAt,
+							Exhausted:     tc.cooldownFor >= 5*time.Minute,
+						},
+						LastError: &coreauth.Error{
+							HTTPStatus: http.StatusTooManyRequests,
+							Message:    "Individual quota reached. Resets in " + tc.cooldownFor.String() + ".",
+						},
+					},
+				},
+			}
+			if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+				t.Fatalf("Register(): %v", errReg)
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: modelID}})
+			defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+
+			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+			h := NewGeminiAPIHandler(base)
+			router := gin.New()
+			router.POST("/v1beta/models/*action", h.GeminiHandler)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+modelID+tc.action, strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+			}
+			if tc.wantNoRetry {
+				if got := rec.Header().Get("X-Should-Retry"); got != "false" {
+					t.Fatalf("X-Should-Retry = %q, want false", got)
+				}
+				if got := rec.Header().Get("Retry-After"); got != "" {
+					t.Fatalf("Retry-After = %q, want empty in usage-limit mode", got)
+				}
+			} else if got := rec.Header().Get("Retry-After"); got == "" {
+				t.Fatalf("Retry-After header missing on cooldown 429; headers=%v", rec.Header())
+			}
+
+			var env struct {
+				Error struct {
+					Code    int              `json:"code"`
+					Message string           `json:"message"`
+					Status  string           `json:"status"`
+					Details []map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &env); errUnmarshal != nil {
+				t.Fatalf("unmarshal Google RPC APIError failed: %v; body=%s", errUnmarshal, rec.Body.String())
+			}
+			if env.Error.Code != http.StatusTooManyRequests || env.Error.Status != "RESOURCE_EXHAUSTED" {
+				t.Fatalf("error code/status = (%d, %q), want (429, RESOURCE_EXHAUSTED); body=%s", env.Error.Code, env.Error.Status, rec.Body.String())
+			}
+			if !strings.Contains(env.Error.Message, "Resets in ") {
+				t.Fatalf("error.message = %q, want 'Resets in ...'", env.Error.Message)
+			}
+
+			var sawErrorInfo, sawRetryInfo bool
+			for _, detail := range env.Error.Details {
+				switch detail["@type"] {
+				case "type.googleapis.com/google.rpc.ErrorInfo":
+					sawErrorInfo = true
+					if reason, _ := detail["reason"].(string); reason != tc.wantReason {
+						t.Fatalf("ErrorInfo.reason = %q, want %q", reason, tc.wantReason)
+					}
+					meta, _ := detail["metadata"].(map[string]any)
+					if delayStr, _ := meta["quotaResetDelay"].(string); delayStr == "" {
+						t.Fatalf("ErrorInfo.metadata.quotaResetDelay missing: %+v", meta)
+					}
+					tsStr, _ := meta["quotaResetTimeStamp"].(string)
+					if parsedTS, errParse := time.Parse(time.RFC3339, tsStr); errParse != nil || time.Until(parsedTS) < tc.cooldownFor-time.Minute || time.Until(parsedTS) > tc.cooldownFor+time.Minute {
+						t.Fatalf("ErrorInfo.metadata.quotaResetTimeStamp = %q (err=%v), want ~%v in future", tsStr, errParse, tc.cooldownFor)
+					}
+				case "type.googleapis.com/google.rpc.RetryInfo":
+					sawRetryInfo = true
+					if retryDelay, _ := detail["retryDelay"].(string); !strings.HasSuffix(retryDelay, "s") {
+						t.Fatalf("RetryInfo.retryDelay = %q, want protobuf duration seconds", retryDelay)
+					}
+				}
+			}
+			if !sawErrorInfo || !sawRetryInfo {
+				t.Fatalf("missing Google RPC details: sawErrorInfo=%v sawRetryInfo=%v; body=%s", sawErrorInfo, sawRetryInfo, rec.Body.String())
+			}
+		})
+	}
+}
