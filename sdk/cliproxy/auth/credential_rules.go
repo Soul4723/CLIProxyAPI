@@ -262,6 +262,17 @@ func QuotaRecoveryWindow(q QuotaState, at time.Time, retry *time.Duration) (time
 	return next, q.BackoffLevel
 }
 
+func quotaRecoveryWindowForRouting(q QuotaState, at time.Time, retry *time.Duration, preserveExplicitQuotaReset bool) (time.Time, int) {
+	if !preserveExplicitQuotaReset || retry == nil || *retry <= 0 {
+		return QuotaRecoveryWindow(q, at, retry)
+	}
+	next := at.Add(*retry).Round(0)
+	if q.NextRecoverAt.After(next) {
+		next = q.NextRecoverAt
+	}
+	return next, q.BackoffLevel
+}
+
 // ClearDisabledCredentialCooldowns applies a cooling-policy change to an owned snapshot.
 func ClearDisabledCredentialCooldowns(a *Auth, now time.Time) bool {
 	return a != nil && clearDisabledCooldownStateForAuth(a, now)

@@ -72,6 +72,44 @@ func TestUsageLimitRefusalForPool(t *testing.T) {
 	}
 }
 
+func TestPlanFirstUsageLimitRequiresPaidCredentialsAlsoExhausted(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(2 * time.Hour)
+	plan := credentialQuotaAuth("plan", true, reset, 300)
+	plan.Provider = "codex"
+	plan.Attributes = map[string]string{"auth_kind": AuthKindOAuth}
+	paid := &Auth{ID: "paid", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"auth_kind": AuthKindAPIKey}}
+	m := usageLimitManager(t, plan, paid)
+	m.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{"gpt-5"}}})
+	if refusal := poolRefusal(m, now); refusal != nil {
+		t.Fatalf("refusal = %+v while paid credential can still serve, want nil", refusal)
+	}
+}
+
+func TestPlanFirstUsageLimitWrapsExhaustedPlanAttempt(t *testing.T) {
+	SetQuotaCooldownResponseMode("usage-limit")
+	t.Cleanup(func() { SetQuotaCooldownResponseMode("") })
+	now := time.Now()
+	plan := credentialQuotaAuth("plan-only", true, now.Add(2*time.Hour), 300)
+	plan.Provider = "claude"
+	plan.Attributes = map[string]string{"auth_kind": AuthKindOAuth}
+	m := NewManager(nil, nil, nil)
+	m.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+	if _, errRegister := m.Register(WithSkipPersist(context.Background()), plan); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(plan.ID, plan.Provider, []*registry.ModelInfo{{ID: "opus-lean"}})
+	t.Cleanup(func() { reg.UnregisterClient(plan.ID) })
+	m.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{"opus-lean"}}})
+
+	upstreamQuotaErr := markAttemptProvider(&Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}, "claude")
+	got := m.usageLimitResponseError(context.Background(), []string{"claude"}, "opus-lean", cliproxyexecutor.Options{}, upstreamQuotaErr)
+	if got == nil || got.usageLimit == nil {
+		t.Fatalf("usageLimitResponseError() = %v, want aggregated quota exhaustion for attempted plan", got)
+	}
+}
+
 func TestQuotaExhaustionEvidenceMustCoverModelDeadline(t *testing.T) {
 	now := time.Now()
 	recover := now.Add(2 * time.Hour)

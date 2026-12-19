@@ -2749,6 +2749,9 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	if m.HomeEnabled() {
+		if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+			return nil, nil, planFirstHomeModeError()
+		}
 		clearSchedulerSelectionID(opts.Metadata)
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
 		return auth, exec, err
@@ -2788,6 +2791,8 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 	}
 	registryRef := registry.GetGlobalRegistry()
+	routingConfig := m.runtimeConfigSnapshot()
+	planFirst := isPlanFirstModel(routingConfig, model)
 	targetKey := canonicalSchedulingProvider(provider)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
@@ -2797,15 +2802,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
+	var planFirstCandidates []*Auth
 	if trackTransientAffinity {
 		affinityCandidates = make([]*Auth, 0, len(m.auths))
 	}
 	skippedImageGenDisabled := false
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) || canonicalSchedulingProvider(executorKeyFromAuth(candidate)) != targetKey {
-			continue
-		}
-		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
 		if !eligibility.allows(candidate, model) {
@@ -2815,6 +2818,12 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		if planFirst {
+			planFirstCandidates = append(planFirstCandidates, candidate)
+		}
+		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -2832,6 +2841,12 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			continue
 		}
 		candidates = append(candidates, candidate)
+	}
+	if planFirst {
+		selectedTier := planFirstTierCandidates(m, routingConfig, model, planFirstCandidates, time.Now())
+		candidates = filterAuthsToIDs(candidates, selectedTier)
+		affinityCandidates = filterAuthsToIDs(affinityCandidates, selectedTier)
+		accountingCandidates = filterAuthsToIDs(accountingCandidates, selectedTier)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider})
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
@@ -3175,6 +3190,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
+		if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+			return nil, nil, planFirstHomeModeError()
+		}
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
 		return auth, exec, err
 	}
@@ -3183,6 +3201,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+	if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+		return m.pickNextLegacy(ctx, provider, model, opts, tried)
+	}
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
 	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
@@ -3305,6 +3326,9 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	if m.HomeEnabled() {
+		if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+			return nil, nil, "", planFirstHomeModeError()
+		}
 		clearSchedulerSelectionID(opts.Metadata)
 		return m.pickNextViaHome(ctx, model, opts, tried)
 	}
@@ -3350,6 +3374,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 	}
 	registryRef := registry.GetGlobalRegistry()
+	routingConfig := m.runtimeConfigSnapshot()
+	planFirst := isPlanFirstModel(routingConfig, model)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
 	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
 	_, weighted := selector.(*WeightedRoundRobinSelector)
@@ -3358,15 +3384,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	trackPinnedAccounting := pinnedAuthID != "" && weighted
 	var accountingCandidates, affinityCandidates []*Auth
+	var planFirstCandidates []*Auth
 	if trackTransientAffinity {
 		affinityCandidates = make([]*Auth, 0, len(m.auths))
 	}
 	skippedImageGenDisabled := false
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
-			continue
-		}
-		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
 		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
@@ -3388,6 +3412,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
+		if planFirst {
+			planFirstCandidates = append(planFirstCandidates, candidate)
+		}
+		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
+			continue
+		}
 		_, used := tried[candidate.ID]
 		// Pinning restricts selection, not the eligible pool used for accounting.
 		if trackPinnedAccounting && !used {
@@ -3403,6 +3433,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			continue
 		}
 		candidates = append(candidates, candidate)
+	}
+	if planFirst {
+		selectedTier := planFirstTierCandidates(m, routingConfig, model, planFirstCandidates, time.Now())
+		candidates = filterAuthsToIDs(candidates, selectedTier)
+		affinityCandidates = filterAuthsToIDs(affinityCandidates, selectedTier)
+		accountingCandidates = filterAuthsToIDs(accountingCandidates, selectedTier)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers)
 	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
@@ -3598,6 +3634,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
+		if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+			return nil, nil, "", planFirstHomeModeError()
+		}
 		return m.pickNextViaHome(ctx, model, opts, tried)
 	}
 	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
@@ -3605,6 +3644,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+	if isPlanFirstModel(m.runtimeConfigSnapshot(), model) {
+		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
+	}
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
 	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {

@@ -144,6 +144,8 @@ type Result struct {
 	// cooldown. Zero means unknown (direct MarkResult callers) and is exempt
 	// from the ordering guard.
 	ExecutionSeq uint64
+	// planFirstRouting preserves confirmed upstream reset deadlines for configured aliases.
+	planFirstRouting bool
 }
 
 // Selector chooses an auth candidate for execution.
