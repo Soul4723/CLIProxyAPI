@@ -60,10 +60,10 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 		if skipped {
 			continue
 		}
-		if reset := claudePlanRejectionReset(plan); !reset.IsZero() {
+		if plan.Provider == "claude" && plan.Quota.Reason == "credential_quota" {
 			// A later sign-in failure is independent of an already confirmed
 			// rejection. Never bill during the grace period after the reset.
-			exhausted = reset.After(now)
+			exhausted = claudePlanExhausted(plan.Quota, now)
 		}
 		if !exhausted {
 			return plans
@@ -79,31 +79,30 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 // Older verification probes retained Claude's rejection headers but dropped
 // the exhaustion flag. Accept only an explicit shared window tied to this
 // credential cooldown, never passive usage, overage, or a generic retry hint.
-func claudePlanRejectionReset(plan *Auth) time.Time {
-	q := plan.Quota
-	if plan.Provider != "claude" || !q.Exceeded || q.Reason != "credential_quota" || q.cooldownSignals == nil {
-		return time.Time{}
+func claudePlanExhausted(q QuotaState, now time.Time) bool {
+	if !q.Exceeded || !q.NextRecoverAt.After(now) || len(q.cooldownSignals) == 0 {
+		return false
 	}
-	const prefix = "Anthropic-Ratelimit-Unified-"
-	if !strings.EqualFold(q.cooldownSignals[prefix+"Status"], "rejected") {
-		return time.Time{}
+	legacy := !q.Exhausted
+	if legacy && !strings.EqualFold(q.cooldownSignals["Anthropic-Ratelimit-Unified-Status"], "rejected") {
+		return false
 	}
 	for _, window := range []string{"7d", "5h"} {
 		if !strings.EqualFold(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Status")], "rejected") {
 			continue
 		}
 		seconds, err := strconv.ParseInt(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Reset")], 10, 64)
-		if err != nil || seconds <= 0 {
+		if err != nil || seconds <= now.Unix() || seconds > q.NextRecoverAt.Unix() {
 			continue
 		}
-		reset := time.Unix(seconds, 0)
-		// The Claude parser adds up to 30 seconds of grace before the
-		// cooldown is recorded. Bucket both deadlines to whole seconds.
-		if grace := q.NextRecoverAt.Unix() - seconds; grace >= 0 && grace <= 30 {
-			return reset
+		// Require the matching stored deadline for legacy records. The Claude
+		// parser adds up to 30s grace. For confirmed responses Retry-After can
+		// extend scheduling, but only the provider's window can authorize spend.
+		if !legacy || q.NextRecoverAt.Unix()-seconds <= 30 {
+			return true
 		}
 	}
-	return time.Time{}
+	return false
 }
 
 func planFirstCredentialTier(cfg *internalconfig.Config, candidate *Auth) string {

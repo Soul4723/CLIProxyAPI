@@ -293,6 +293,20 @@ func TestPlanFirstRestoredClaudeQuota(t *testing.T) {
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)
 	cfg := &internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{"opus-heavy"}}}
 	paid := &Auth{ID: "paid", Provider: "claude", Status: StatusActive, Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey}}
+	t.Run("a later retry deadline cannot extend paid fallback", func(t *testing.T) {
+		for _, delay := range []time.Duration{30 * time.Second, 31 * time.Second, 15 * time.Minute} {
+			a := plan("confirmed", false)
+			a.Quota.Exhausted = true
+			a.Quota.NextRecoverAt = deadline.Add(delay)
+			a.NextRetryAfter = a.Quota.NextRecoverAt
+			for _, at := range []time.Time{deadline.Add(-time.Nanosecond), deadline, deadline.Add(time.Nanosecond)} {
+				got := manager.planFirstTierCandidates(context.Background(), cfg, "opus-heavy", cliproxyexecutor.Options{}, []*Auth{a, paid}, at)
+				if (len(got) == 1 && got[0] == paid) != at.Before(deadline) {
+					t.Errorf("at %v from reset with %v grace got %v", at.Sub(deadline), delay, authIDs(got))
+				}
+			}
+		}
+	})
 	for _, tc := range []struct {
 		name     string
 		change   func(*Auth)
