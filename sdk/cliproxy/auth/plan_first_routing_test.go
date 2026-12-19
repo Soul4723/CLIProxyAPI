@@ -337,3 +337,24 @@ func TestPlanFirstRestoredClaudeQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudePlanResetFormats(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	reset := now.Add(time.Hour)
+	for _, stamp := range []string{reset.Format(http.TimeFormat), reset.Format(time.RFC3339), strconv.FormatInt(reset.Unix(), 10) + ".0"} {
+		q := QuotaState{Exceeded: true, Reason: "credential_quota", Exhausted: true, NextRecoverAt: reset.Add(30 * time.Second),
+			cooldownSignals: map[string]string{"Anthropic-Ratelimit-Unified-5h-Status": "rejected", "Anthropic-Ratelimit-Unified-5h-Reset": stamp}}
+		if !claudePlanExhausted(q, now) || claudePlanExhausted(q, reset) {
+			t.Errorf("failed to honor the provider boundary for %s", stamp)
+		}
+	}
+	q := QuotaState{Exceeded: true, Reason: "credential_quota", Exhausted: true, NextRecoverAt: reset.Add(30 * time.Second),
+		cooldownSignals: map[string]string{"Anthropic-Ratelimit-Unified-Status": "rejected", "Anthropic-Ratelimit-Unified-Reset": reset.Format(time.RFC3339)}}
+	if !claudePlanExhausted(q, now) || claudePlanExhausted(q, reset) {
+		t.Error("expected confirmed shared rejection only until the unified reset")
+	}
+	q.cooldownSignals["Anthropic-Ratelimit-Unified-Representative-Claim"] = "overage"
+	if claudePlanExhausted(q, now) {
+		t.Error("overage claim must not open a paid route")
+	}
+}
