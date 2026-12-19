@@ -2376,9 +2376,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if result.AuthID == "" {
 		return false
 	}
-	if result.RetryAfter == nil && result.QuotaResetAfter != nil && QuotaCooldownUsageLimitModeEnabled() {
+	if m != nil {
+		cfg := m.runtimeConfigSnapshot()
+		result.planFirstRouting = isPlanFirstModel(cfg, result.RouteModel) || isPlanFirstModel(cfg, result.Model)
+	}
+	if result.RetryAfter == nil && result.QuotaResetAfter != nil && (QuotaCooldownUsageLimitModeEnabled() || (result.planFirstRouting && result.QuotaExhausted)) {
 		// Only the usage-limit mode must know when quota returns; the default
-		// mode keeps the cooldown it always had for such errors.
+		// mode keeps the cooldown it always had unless plan-first routing needs
+		// the explicit reset to decide when paid credentials become eligible.
 		result.RetryAfter = result.QuotaResetAfter
 	}
 	if ctx == nil {
@@ -2801,7 +2806,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							reusedOpenWindow := false
 							var baseBackoffBefore int
 							if result.RetryAfter != nil {
-								next, _ = QuotaRecoveryWindow(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter)
+								next, _ = quotaRecoveryWindowForRouting(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter, result.planFirstRouting && result.QuotaExhausted)
 								// A provider reset with explicit exhaustion is evidence;
 								// exponential backoff never is.
 								quotaExhausted, quotaWindow = result.QuotaExhausted, result.QuotaLimitWindowMinutes
@@ -3206,7 +3211,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 					}
 				}
-				ownAuthForceDeadline, ownAuthRetryDeadline := applyAuthFailureWithPolicy(auth, result.Error, result.RetryAfter, now, disableCooling, policy.TransientErrorCooldownSeconds)
+				ownAuthForceDeadline, ownAuthRetryDeadline := applyAuthFailureWithRouting(auth, result.Error, result.RetryAfter, now, disableCooling, policy.TransientErrorCooldownSeconds, result.planFirstRouting && result.QuotaExhausted)
 				cooldownSeq := currentSeq()
 				isQuota429 := !disableCooling &&
 					statusCodeFromResult(result.Error) == 429 &&
@@ -5918,6 +5923,10 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 	return applyAuthFailureWithPolicy(auth, resultErr, retryAfter, now, disableCooling, int(transientErrorCooldownSeconds.Load()))
 }
 func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool, seconds int) (time.Time, time.Time) {
+	return applyAuthFailureWithRouting(auth, resultErr, retryAfter, now, disableCooling, seconds, false)
+}
+
+func applyAuthFailureWithRouting(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool, seconds int, preserveExplicitQuotaReset bool) (time.Time, time.Time) {
 	if auth == nil {
 		return time.Time{}, time.Time{}
 	}
@@ -6040,7 +6049,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			if !disableCooling {
 				if retryAfter != nil {
 					cooldown := *retryAfter
-					if cooldown < minQuotaCooldownFloor {
+					if cooldown < minQuotaCooldownFloor && !preserveExplicitQuotaReset {
 						cooldown = minQuotaCooldownFloor
 					}
 					next = now.Add(cooldown).Round(0)

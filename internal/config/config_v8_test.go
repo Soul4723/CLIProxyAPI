@@ -106,6 +106,28 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	}
 }
 
+func TestPlanFirstRoutingConfigRoundTrips(t *testing.T) {
+	input := []byte("config-version: 8\nrouting:\n  plan-first-models: [opus-lean, opus-heavy]\n  plan-key-providers: [subscription]\n")
+	cfg, err := ParseConfigBytes(input)
+	if err != nil {
+		t.Fatalf("parse plan-first routing config: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Routing.PlanFirstModels, []string{"opus-lean", "opus-heavy"}) || !reflect.DeepEqual(cfg.Routing.PlanKeyProviders, []string{"subscription"}) {
+		t.Fatalf("parsed plan-first routing = %+v", cfg.Routing)
+	}
+	encoded, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal plan-first routing config: %v", err)
+	}
+	reloaded, err := ParseConfigBytes(encoded)
+	if err != nil {
+		t.Fatalf("reload plan-first routing config: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded.Routing.PlanFirstModels, cfg.Routing.PlanFirstModels) || !reflect.DeepEqual(reloaded.Routing.PlanKeyProviders, cfg.Routing.PlanKeyProviders) {
+		t.Fatalf("reloaded plan-first routing = %+v, want %+v", reloaded.Routing, cfg.Routing)
+	}
+}
+
 func TestV8ShutdownTimeoutParse(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -199,6 +199,15 @@ access:
 # Routing strategy for selecting credentials when multiple match.
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
+  # Public model aliases that use plan credentials first and paid API credentials only after every
+  # matching plan credential reports explicit quota exhaustion.
+  # Without an eligible plan, requests for these aliases fail closed. After a reset the
+  # next request returns to a plan. An explicit credential lock is never redirected.
+  # Configure the same upstream model behind each alias on every participating account.
+  # plan-first-models: ["opus-lean", "opus-heavy"]
+  # OpenAI-compatible group names that represent subscriptions for plan-first-models. Other
+  # API-key credentials are metered. OAuth credentials are treated as plans.
+  # plan-key-providers: ["opencode-go"]
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.
   # Sticky requests (including inherited and LCP bindings) also consume weighted credits

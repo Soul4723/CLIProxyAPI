@@ -860,6 +860,14 @@ type RoutingConfig struct {
 	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 
+	// PlanFirstModels lists exact public model aliases routed to plan-backed credentials first,
+	// with paid credentials eligible only after every matching plan reports explicit quota exhaustion.
+	PlanFirstModels []string `yaml:"plan-first-models,omitempty" json:"plan-first-models,omitempty"`
+
+	// PlanKeyProviders lists OpenAI-compatible credential group names that represent plans rather
+	// than metered API keys for PlanFirstModels routing.
+	PlanKeyProviders []string `yaml:"plan-key-providers,omitempty" json:"plan-key-providers,omitempty"`
+
 	// SessionAffinity enables universal session-sticky routing for all clients.
 	// Explicit Claude Code, Codex, OpenCode, pi, and generic (X-Session-ID) session headers
 	// are preferred, followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
