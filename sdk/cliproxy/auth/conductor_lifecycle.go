@@ -236,6 +236,10 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 }
 
 func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func()) (*Auth, error) {
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
+	}
 	now := time.Now()
 	if auth.Generation == 0 {
 		auth.Generation = 1
@@ -257,7 +261,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.devinModelLevelCoolingEnabled() {
-		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
+		cooldownStateChanged = RescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	auth.EnsureIndex()
 	m.mu.Lock()
@@ -321,6 +325,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.deferredRefreshLog != nil {
+		delete(m.deferredRefreshLog, auth.ID)
+	}
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -526,6 +533,17 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
 	baseSuperseded = base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing))
+	// Do not let an in-flight OAuth refresh or prepare overwrite a credential that no longer permits refresh.
+	if mode == updateModeRefresh && authDisallowsRefresh(existing) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, true, false, nil
+	}
+	if mode == updateModePrepare && authDisallowsRefresh(existing) && ((base != nil && !authDisallowsRefresh(base)) || !authDisallowsRefresh(auth)) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, true, false, nil
+	}
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
 	if mode == updateModeRefresh && baseSuperseded {
 		if auth.CodexRefreshPatch == nil || !auth.CodexRefreshPatch.CanApplyTo(existing.Metadata) {
@@ -556,6 +574,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth = merged
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
+	}
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
 	}
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
@@ -618,14 +640,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	now := time.Now()
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if isFileSnapshot {
-			auth.ModelStates = existing.ModelStates
+			auth.ModelStates = cloneModelStates(existing.ModelStates)
 			auth.LastRefreshedAt = existing.LastRefreshedAt
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
 			}
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
-			auth.ModelStates = existing.ModelStates
+			auth.ModelStates = cloneModelStates(existing.ModelStates)
 		}
 		if isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now)) {
 			if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
@@ -648,8 +670,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			auth.credentialRetryAfter = existing.credentialRetryAfter
+			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 			auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
@@ -684,8 +708,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
 						auth.credentialRetryAfter = time.Time{}
+						auth.authCredentialRebindUntil = time.Time{}
 						auth.nonAuthCredentialRetryAfter = time.Time{}
 						auth.nonAuthCredentialLastError = nil
+						auth.nonAuthCredentialRebindUntil = time.Time{}
 						auth.nonQuotaCooldownUntil = time.Time{}
 						auth.LastError = nil
 						auth.StatusMessage = ""
@@ -727,7 +753,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// A refresh that confirms quota restoration (issue #6690) releases the
 		// credential-wide cooldown early; otherwise the active credential
 		// quota below is preserved exactly as before.
-		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
+		devinQuotaRestored := mode == updateModeRefresh && ApplyDevinQuotaRestoration(auth, existing, now)
 		if devinQuotaRestored {
 			cooldownStateChanged = true
 		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
@@ -748,7 +774,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			}
 			// Preserve cooldown fields; keep the newest observation snapshot.
 			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota
+			auth.Quota = existing.Quota.Clone()
 			auth.Quota.ObservedAt = observation.ObservedAt
 			auth.Quota.Signals = observation.Signals
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
@@ -757,8 +783,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			if !clearedAuthGrantRetry {
 				auth.credentialRetryAfter = existing.credentialRetryAfter
+				auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 				auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 				auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+				auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 				auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			}
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
@@ -773,8 +801,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
 			auth.credentialRetryAfter = existing.credentialRetryAfter
+			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
 			auth.nonAuthCredentialLastError = cloneError(existing.nonAuthCredentialLastError)
+			auth.nonAuthCredentialRebindUntil = existing.nonAuthCredentialRebindUntil
 			auth.nonQuotaCooldownUntil = existing.nonQuotaCooldownUntil
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 			if auth.LastError == nil && existing.LastError != nil {
@@ -821,7 +851,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.devinModelLevelCoolingEnabled() {
-		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
+		cooldownStateChanged = RescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	if existing.Metadata != nil && AntigravityAuthGrantFingerprint(existing) == AntigravityAuthGrantFingerprint(auth) {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {
@@ -910,6 +940,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {
+		delete(m.deferredRefreshLog, auth.ID)
+	}
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -1127,6 +1160,9 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	if m.modelPoolOffsets != nil {
 		delete(m.modelPoolOffsets, id)
 	}
+	if m.deferredRefreshLog != nil {
+		delete(m.deferredRefreshLog, id)
+	}
 	for sessionID, sessionAuths := range m.homeRuntimeAuths {
 		if sessionAuths == nil {
 			continue
@@ -1191,6 +1227,7 @@ func (m *Manager) invalidateSessionAffinity(authID string) {
 	sel := m.Selector()
 	if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateAuth(authID)
+		m.releasePluginSessionBindingsForAuth(authID)
 	}
 }
 
@@ -1249,6 +1286,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	now := time.Now()
 	previousAuths := m.auths
 	m.auths = make(map[string]*Auth, len(items))
+	m.deferredRefreshLog = nil
 	if m.authEpochs == nil {
 		m.authEpochs = make(map[string]uint64, len(items))
 	}
@@ -1261,6 +1299,10 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		auth.EnsureIndex()
+		auth.localModelManager = nil
+		if m.usesPublishedModelRoutes(auth) {
+			auth.localModelManager = m
+		}
 		_ = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false)
 		seedInitialForceCooldownDeadlines(auth)
 		if len(auth.ModelStates) > 0 {
