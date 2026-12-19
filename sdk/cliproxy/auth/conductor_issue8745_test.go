@@ -43,9 +43,16 @@ type issue8745Executor struct {
 	failRemaining int
 	failErr       error
 	onFail        func(authID string)
+	scrubbing     bool
 }
 
 func (e *issue8745Executor) Identifier() string { return e.id }
+
+// SupportsAntigravityCrossAccountSignatureScrubbing mirrors AntigravityExecutor,
+// which scrubs foreign thought signatures, when scrubbing is set.
+func (e *issue8745Executor) SupportsAntigravityCrossAccountSignatureScrubbing() bool {
+	return e.scrubbing
+}
 
 func (e *issue8745Executor) ShouldPrepareRequestAuth(*Auth) bool { return true }
 
@@ -181,6 +188,7 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 		wantSuccess    bool
 		wantErrSubstr  string
 		wantSiblingRun bool
+		scrubbing      bool
 	}{
 		{
 			name:          "round_robin_503",
@@ -230,6 +238,7 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 			payload:        thoughtSigPayload,
 			wantSuccess:    true,
 			wantSiblingRun: true,
+			scrubbing:      true,
 		},
 	}
 
@@ -259,6 +268,7 @@ func TestIssue8745_BoundAntigravityMidRequestFailureDoesNotReplayOrBlameSibling(
 						id:            "antigravity",
 						failRemaining: tc.failCount,
 						failErr:       tc.failErr,
+						scrubbing:     tc.scrubbing,
 					}
 					m.RegisterExecutor(exec)
 
