@@ -283,3 +283,34 @@ func TestQuotaRecheck_SkipsShortAndNonQuotaCooldowns(t *testing.T) {
 		})
 	}
 }
+
+type explicitRecheckLimit struct{ quotaRecheckLimitError }
+
+func (explicitRecheckLimit) IsQuotaExhausted() bool          { return true }
+func (explicitRecheckLimit) QuotaLimitWindowMinutes() int64  { return 10080 }
+func (explicitRecheckLimit) QuotaResetAfter() *time.Duration { return nil }
+
+func TestQuotaRecheckPreservesExplicitExhaustion(t *testing.T) {
+	withQuotaRecheckInterval(t, defaultQuotaRecheckIntervalSeconds)
+	const provider, model = "claude", "plan-recheck-model"
+	exec := &quotaRecheckExecutor{id: provider, fail: func(call int) error {
+		return explicitRecheckLimit{quotaRecheckLimitError{retryAfter: time.Duration(call) * time.Hour, credentialScoped: true}}
+	}}
+	m, id := newQuotaRecheckManager(t, provider, model, exec)
+	ctx := WithSkipPersist(context.Background())
+	if _, err := m.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err == nil {
+		t.Fatal("expected initial quota rejection")
+	}
+	before, _ := m.GetByID(id)
+	if !before.Quota.Exhausted {
+		t.Fatal("initial 429 lost explicit exhaustion")
+	}
+	m.recheckQuotaCooldowns(ctx)
+	after, _ := m.GetByID(id)
+	if exec.callCount() != 2 || !after.Quota.NextRecoverAt.After(before.Quota.NextRecoverAt) {
+		t.Fatal("recheck did not exercise the later deadline")
+	}
+	if !after.Quota.Exhausted || after.Quota.LimitWindowMinutes != 10080 {
+		t.Fatalf("recheck lost quota evidence: %+v", after.Quota)
+	}
+}

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -261,6 +262,63 @@ func TestPlanFirstRestoreCannotSelectAPaidAccountWhilePlanAvailable(t *testing.T
 			}
 			if err != nil || got == nil || got.ID != "current-plan" {
 				t.Fatalf("restored selection = %v, %v, want current-plan", got, err)
+			}
+		})
+	}
+}
+
+func TestPlanFirstRestoredClaudeQuota(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	deadline := now.Add(2 * time.Hour)
+	plan := func(id string, unauthorized bool) *Auth {
+		a := &Auth{ID: id, Provider: "claude", Status: StatusActive, Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth}}
+		next := deadline.Add(30 * time.Second)
+		lastError := &Error{HTTPStatus: 429}
+		if unauthorized {
+			lastError = &Error{HTTPStatus: 401, Code: "unauthorized"}
+		}
+		record := CooldownStateRecord{Provider: "claude", AuthID: id, Reason: "credential_quota", Status: "cooling", UpdatedAt: now.Add(-time.Minute), NextRetryAfter: next, LastError: lastError,
+			Quota: QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: next},
+			CooldownSignals: map[string]string{
+				"Anthropic-Ratelimit-Unified-Status":    "rejected",
+				"Anthropic-Ratelimit-Unified-5h-Status": "allowed",
+				"Anthropic-Ratelimit-Unified-7d-Status": "rejected",
+				"Anthropic-Ratelimit-Unified-7d-Reset":  strconv.FormatInt(deadline.Unix(), 10),
+			}}
+		if !restoreCredentialCooldown(a, record, now, false, false, false) {
+			t.Fatal("missing restored credential cooldown")
+		}
+		return a
+	}
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	cfg := &internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{"opus-heavy"}}}
+	paid := &Auth{ID: "paid", Provider: "claude", Status: StatusActive, Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey}}
+	for _, tc := range []struct {
+		name     string
+		change   func(*Auth)
+		at       time.Time
+		wantPaid bool
+	}{
+		{"active earlier rejection survives a later sign-in error", nil, now, true},
+		{"just before reset", nil, deadline.Add(-time.Nanosecond), true},
+		{"at reset", nil, deadline, false},
+		{"after reset", nil, deadline.Add(time.Nanosecond), false},
+		{"sign-in error alone", func(a *Auth) { a.Quota.cooldownSignals = nil }, now, false},
+		{"generic limit", func(a *Auth) { a.Quota.cooldownSignals = map[string]string{"Retry-After": "7200"} }, now, false},
+		{"unrelated window", func(a *Auth) { a.Quota.cooldownSignals["Anthropic-Ratelimit-Unified-7d-Status"] = "allowed" }, now, false},
+		{"wrong reset", func(a *Auth) {
+			a.Quota.cooldownSignals["Anthropic-Ratelimit-Unified-7d-Reset"] = strconv.FormatInt(now.Add(time.Hour).Unix(), 10)
+		}, now, false},
+		{"released", func(a *Auth) { a.Quota.Exceeded = false }, now, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := plan("first", false), plan("second", true)
+			if tc.change != nil {
+				tc.change(b)
+			}
+			got := manager.planFirstTierCandidates(context.Background(), cfg, "opus-heavy", cliproxyexecutor.Options{}, []*Auth{a, b, paid}, tc.at)
+			if (len(got) == 1 && got[0] == paid) != tc.wantPaid {
+				t.Fatalf("got %v, want paid %v", authIDs(got), tc.wantPaid)
 			}
 		})
 	}

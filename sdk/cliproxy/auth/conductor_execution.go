@@ -5050,6 +5050,8 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 		RegistrationEpoch: regEpoch,
 		ExecutionSeq:      executionSeq,
 	}
+	// A quota recheck can replace the cooldown and its evidence together.
+	result.attachQuotaEvidence(err)
 	m.ApplyRequestScopedErrorResult(execCtx, auth, err, &result)
 	m.MarkResult(execCtx, result)
 }

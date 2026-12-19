@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,11 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 		if skipped {
 			continue
 		}
+		if reset := claudePlanRejectionReset(plan); !reset.IsZero() {
+			// A later sign-in failure is independent of an already confirmed
+			// rejection. Never bill during the grace period after the reset.
+			exhausted = reset.After(now)
+		}
 		if !exhausted {
 			return plans
 		}
@@ -68,6 +74,36 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 		return plans
 	}
 	return paid
+}
+
+// Older verification probes retained Claude's rejection headers but dropped
+// the exhaustion flag. Accept only an explicit shared window tied to this
+// credential cooldown, never passive usage, overage, or a generic retry hint.
+func claudePlanRejectionReset(plan *Auth) time.Time {
+	q := plan.Quota
+	if plan.Provider != "claude" || !q.Exceeded || q.Reason != "credential_quota" || q.cooldownSignals == nil {
+		return time.Time{}
+	}
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	if !strings.EqualFold(q.cooldownSignals[prefix+"Status"], "rejected") {
+		return time.Time{}
+	}
+	for _, window := range []string{"7d", "5h"} {
+		if !strings.EqualFold(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Status")], "rejected") {
+			continue
+		}
+		seconds, err := strconv.ParseInt(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Reset")], 10, 64)
+		if err != nil || seconds <= 0 {
+			continue
+		}
+		reset := time.Unix(seconds, 0)
+		// The Claude parser adds up to 30 seconds of grace before the
+		// cooldown is recorded. Bucket both deadlines to whole seconds.
+		if grace := q.NextRecoverAt.Unix() - seconds; grace >= 0 && grace <= 30 {
+			return reset
+		}
+	}
+	return time.Time{}
 }
 
 func planFirstCredentialTier(cfg *internalconfig.Config, candidate *Auth) string {
