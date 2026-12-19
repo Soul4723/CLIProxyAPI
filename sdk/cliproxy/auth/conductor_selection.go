@@ -2955,6 +2955,12 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 						}
 						liveCandidates = append(liveCandidates, cand)
 					}
+					if planFirst {
+						// The plugin lookup can outlast a quota reset. Re-evaluate the
+						// full pool before restoring a binding, including tried plans.
+						liveAffinity = m.planFirstTierCandidates(ctx, routingConfig, model, opts, liveAffinity, checkNow)
+						liveCandidates = filterAuthsToIDs(liveCandidates, liveAffinity)
+					}
 					affinityCopy := cloneAuthSlice(liveAffinity)
 					if len(liveCandidates) == 0 {
 						m.mu.RUnlock()
@@ -3553,6 +3559,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 							continue
 						}
 						liveCandidates = append(liveCandidates, cand)
+					}
+					if planFirst {
+						// The plugin lookup can outlast a quota reset. Re-evaluate the
+						// full pool before restoring a binding, including tried plans.
+						liveAffinity = m.planFirstTierCandidates(ctx, routingConfig, model, opts, liveAffinity, checkNow)
+						liveCandidates = filterAuthsToIDs(liveCandidates, liveAffinity)
 					}
 					affinityCopy := cloneAuthSlice(liveAffinity)
 					if len(liveCandidates) == 0 {

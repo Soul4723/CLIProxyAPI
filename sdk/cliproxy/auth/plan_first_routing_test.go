@@ -9,6 +9,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestMarkResult_PlanFirstKeepsExplicitShortQuotaReset(t *testing.T) {
@@ -223,4 +224,44 @@ func TestPlanFirstSessionReturnsToPlanAfterReset(t *testing.T) {
 	pick(AuthKindAPIKey)
 	expireSessionAffinityPriorityModelCooldown(t, m, "session-"+AuthKindOAuth, model)
 	pick(AuthKindOAuth)
+}
+
+func TestPlanFirstRestoreCannotSelectAPaidAccountWhilePlanAvailable(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single", true: "mixed"}[mixed], func(t *testing.T) {
+			const model = "claude-sonnet-4-5"
+			now := time.Now()
+			plugin := &fakeAdvisorAndRestorerPlugin{
+				store: newFakePersistedBindingStore(), restorerEnabled: true,
+				lookupHook: func(context.Context, pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+					return pluginapi.SessionBindingRestoreLookupResponse{Handled: true, AuthID: "restored-paid", LastActiveAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute)}, true, nil
+				},
+			}
+			m, _ := newRestoreTestManager(t, time.Hour, SessionAffinityRebindOnAny, time.Now, now, plugin)
+			m.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{model}}})
+			ctx := WithSkipPersist(context.Background())
+			for id, kind := range map[string]string{"restored-paid": AuthKindAPIKey, "current-plan": AuthKindOAuth} {
+				auth := newRestoreTestAuth(id)
+				auth.Attributes = map[string]string{AttributeAuthKind: kind}
+				if _, err := m.Register(ctx, auth); err != nil {
+					t.Fatal(err)
+				}
+				registerTestAdvisorModel(t, id, "claude", model)
+			}
+			opts := newExplicitSessionOpts("plan-first-restore")
+			var got *Auth
+			var err error
+			if mixed {
+				got, _, _, err = m.pickNextMixed(ctx, []string{"claude"}, model, opts, nil)
+			} else {
+				got, _, err = m.pickNext(ctx, "claude", model, opts, nil)
+			}
+			if _, _, calls, _, _, _ := plugin.stats(); calls == 0 {
+				t.Fatal("restore lookup was not exercised")
+			}
+			if err != nil || got == nil || got.ID != "current-plan" {
+				t.Fatalf("restored selection = %v, %v, want current-plan", got, err)
+			}
+		})
+	}
 }
