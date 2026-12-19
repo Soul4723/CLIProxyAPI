@@ -114,7 +114,7 @@ func TestPlanFirstTierCandidates(t *testing.T) {
 			if tc.selector != nil {
 				m = NewManager(nil, tc.selector, nil)
 			}
-			got := planFirstTierCandidates(m, tc.cfg, model, tc.candidates, now)
+			got := m.planFirstTierCandidates(context.Background(), tc.cfg, model, cliproxyexecutor.Options{}, tc.candidates, now)
 			if tc.want == "" {
 				if len(got) != 0 {
 					t.Fatalf("tier candidates = %v, want none", authIDs(got))
@@ -187,4 +187,40 @@ func TestMixedPlanFirstRoutingPrefersPlans(t *testing.T) {
 	if errPinned == nil {
 		t.Fatal("pinned paid request succeeded while an eligible plan credential remained")
 	}
+}
+
+// Session affinity may switch credentials, unlike an explicit request lock.
+func TestPlanFirstSessionReturnsToPlanAfterReset(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	const model = "session-heavy"
+	ctx := WithSkipPersist(context.Background())
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, TTL: time.Hour})
+	defer affinity.Stop()
+	m := NewManager(nil, affinity, nil)
+	m.SetConfig(&internalconfig.Config{Routing: internalconfig.RoutingConfig{PlanFirstModels: []string{model}}})
+	m.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+	reg := registry.GetGlobalRegistry()
+	for _, kind := range []string{AuthKindOAuth, AuthKindAPIKey} {
+		a := &Auth{ID: "session-" + kind, Provider: "claude", Status: StatusActive, Attributes: map[string]string{AttributeAuthKind: kind}}
+		if _, err := m.Register(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+	}
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: "same-session"}}
+	pick := func(want string) {
+		t.Helper()
+		got, _, err := m.pickNext(ctx, "claude", model, opts, nil)
+		if err != nil || got == nil || got.AuthKind() != want {
+			t.Fatalf("session selection = %v, %v, want %s", got, err, want)
+		}
+	}
+	pick(AuthKindOAuth)
+	reset := time.Hour
+	m.MarkResult(ctx, Result{AuthID: "session-" + AuthKindOAuth, Provider: "claude", Model: model,
+		Error: &Error{HTTPStatus: http.StatusTooManyRequests}, QuotaExhausted: true, RetryAfter: &reset})
+	pick(AuthKindAPIKey)
+	expireSessionAffinityPriorityModelCooldown(t, m, "session-"+AuthKindOAuth, model)
+	pick(AuthKindOAuth)
 }

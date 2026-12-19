@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -29,13 +30,16 @@ func planFirstHomeModeError() error {
 	return &Error{Code: "auth_unavailable", Message: "plan-first model routing is unavailable in CLIProxyAPIHome mode"}
 }
 
-func planFirstTierCandidates(m *Manager, cfg *internalconfig.Config, routeModel string, candidates []*Auth, now time.Time) []*Auth {
+// Consider the entire eligible pool before pins, affinity, and retries narrow it.
+// A failed attempt is not evidence that a subscription is out of quota.
+func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconfig.Config, routeModel string, opts cliproxyexecutor.Options, candidates []*Auth, now time.Time) []*Auth {
 	var plans, paid []*Auth
+	weighted := selectorRequiresPositiveWeight(m.selector)
 	for _, candidate := range candidates {
 		if candidate == nil {
 			continue
 		}
-		if selectorRequiresPositiveWeight(m.selector) && authWeight(candidate) <= 0 {
+		if weighted && authWeight(candidate) <= 0 {
 			continue
 		}
 		switch planFirstCredentialTier(cfg, candidate) {
@@ -45,17 +49,22 @@ func planFirstTierCandidates(m *Manager, cfg *internalconfig.Config, routeModel 
 			paid = append(paid, candidate)
 		}
 	}
-	if len(plans) == 0 {
-		return nil
+	if len(plans) == 0 || len(paid) == 0 {
+		return plans
 	}
+	exhaustedPlans := 0
 	for _, plan := range plans {
-		candidate := planFirstQuotaCandidate(m, cfg, plan, routeModel)
+		candidate, _ := m.quotaCandidate(ctx, cfg, plan, routeModel, opts)
 		_, _, exhausted, skipped := candidateQuotaBlock(candidate, now)
-		if !exhausted || skipped {
+		if skipped {
+			continue
+		}
+		if !exhausted {
 			return plans
 		}
+		exhaustedPlans++
 	}
-	if len(paid) == 0 {
+	if exhaustedPlans == 0 {
 		return plans
 	}
 	return paid
@@ -84,21 +93,6 @@ func planFirstCredentialTier(cfg *internalconfig.Config, candidate *Auth) string
 	default:
 		return ""
 	}
-}
-
-func planFirstQuotaCandidate(m *Manager, cfg *internalconfig.Config, auth *Auth, routeModel string) usageLimitCandidate {
-	baseSelection := m.selectionModelForAuth(auth, routeModel)
-	effectiveSelection := antigravityCheckModelForRequest(nil, auth, routeModel, baseSelection, cliproxyexecutor.Options{}, cfg)
-	candidate := usageLimitCandidate{auth: auth, selectionModel: effectiveSelection}
-	if !sameCanonicalModelKey(effectiveSelection, baseSelection) {
-		candidate.stateModels = []string{effectiveSelection}
-		return candidate
-	}
-	upstreamModels, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(auth, routeModel, false)
-	for _, upstreamModel := range upstreamModels {
-		candidate.stateModels = append(candidate.stateModels, m.stateModelForExecution(auth, routeModel, upstreamModel, pooled))
-	}
-	return candidate
 }
 
 func filterAuthsToIDs(auths, keep []*Auth) []*Auth {

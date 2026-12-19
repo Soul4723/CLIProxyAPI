@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -98,6 +99,23 @@ type usageLimitCandidate struct {
 	auth           *Auth
 	selectionModel string
 	stateModels    []string
+}
+
+// quotaCandidate resolves the same per-request state for plan selection and
+// final usage-limit responses without advancing alias rotation.
+func (m *Manager) quotaCandidate(ctx context.Context, cfg *internalconfig.Config, auth *Auth, routeModel string, opts cliproxyexecutor.Options) (usageLimitCandidate, bool) {
+	baseSelection := m.selectionModelForAuth(auth, routeModel)
+	effectiveSelection := antigravityCheckModelForRequest(ctx, auth, routeModel, baseSelection, opts, cfg)
+	candidate := usageLimitCandidate{auth: auth, selectionModel: effectiveSelection}
+	if !sameCanonicalModelKey(effectiveSelection, baseSelection) {
+		candidate.stateModels = []string{effectiveSelection}
+		return candidate, true
+	}
+	upstreamModels, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(auth, routeModel, false)
+	for _, upstreamModel := range upstreamModels {
+		candidate.stateModels = append(candidate.stateModels, m.stateModelForExecution(auth, routeModel, upstreamModel, pooled))
+	}
+	return candidate, false
 }
 
 // candidateQuotaBlock reports when a credential can serve the request again,
@@ -223,22 +241,14 @@ func (m *Manager) usageLimitRefusalForPoolWithOpts(ctx context.Context, provider
 		}
 		candidate := usageLimitCandidate{auth: auth, selectionModel: model}
 		if hasModel {
-			baseSelection := m.selectionModelForAuth(auth, model)
-			effectiveSelection := antigravityCheckModelForRequest(ctx, auth, model, baseSelection, opts, cfg)
-			candidate.selectionModel = effectiveSelection
-			if !sameCanonicalModelKey(effectiveSelection, baseSelection) {
-				candidate.stateModels = []string{effectiveSelection}
-				if resolvedTargetModel == "" {
-					resolvedTargetModel = effectiveSelection
-				} else if !sameCanonicalModelKey(resolvedTargetModel, effectiveSelection) {
-					resolvedTargetUniform = false
-				}
-			} else {
+			var resolved bool
+			candidate, resolved = m.quotaCandidate(ctx, cfg, auth, model, opts)
+			if !resolved {
 				resolvedTargetUniform = false
-				upstreamModels, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(auth, model, false)
-				for _, upstreamModel := range upstreamModels {
-					candidate.stateModels = append(candidate.stateModels, m.stateModelForExecution(auth, model, upstreamModel, pooled))
-				}
+			} else if resolvedTargetModel == "" {
+				resolvedTargetModel = candidate.selectionModel
+			} else if !sameCanonicalModelKey(resolvedTargetModel, candidate.selectionModel) {
+				resolvedTargetUniform = false
 			}
 		}
 		resetAt, window, ok, skip := candidateQuotaBlock(candidate, now)

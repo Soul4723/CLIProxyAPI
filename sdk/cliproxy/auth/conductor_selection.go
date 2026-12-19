@@ -2811,6 +2811,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if isAuthDisabled(candidate) || canonicalSchedulingProvider(executorKeyFromAuth(candidate)) != targetKey {
 			continue
 		}
+		if !planFirst && !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
+			continue
+		}
 		if !eligibility.allows(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
@@ -2822,9 +2825,6 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		if planFirst {
 			planFirstCandidates = append(planFirstCandidates, candidate)
-		}
-		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
-			continue
 		}
 		_, used := tried[candidate.ID]
 		// Pinning restricts selection, not the eligible pool used for accounting.
@@ -2843,7 +2843,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		candidates = append(candidates, candidate)
 	}
 	if planFirst {
-		selectedTier := planFirstTierCandidates(m, routingConfig, model, planFirstCandidates, time.Now())
+		selectedTier := m.planFirstTierCandidates(ctx, routingConfig, model, opts, planFirstCandidates, time.Now())
 		candidates = filterAuthsToIDs(candidates, selectedTier)
 		affinityCandidates = filterAuthsToIDs(affinityCandidates, selectedTier)
 		accountingCandidates = filterAuthsToIDs(accountingCandidates, selectedTier)
@@ -3393,6 +3393,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if isAuthDisabled(candidate) {
 			continue
 		}
+		if !planFirst && !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
+			continue
+		}
 		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
 		if providerKey == "" {
 			continue
@@ -3415,9 +3418,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if planFirst {
 			planFirstCandidates = append(planFirstCandidates, candidate)
 		}
-		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
-			continue
-		}
 		_, used := tried[candidate.ID]
 		// Pinning restricts selection, not the eligible pool used for accounting.
 		if trackPinnedAccounting && !used {
@@ -3435,7 +3435,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		candidates = append(candidates, candidate)
 	}
 	if planFirst {
-		selectedTier := planFirstTierCandidates(m, routingConfig, model, planFirstCandidates, time.Now())
+		selectedTier := m.planFirstTierCandidates(ctx, routingConfig, model, opts, planFirstCandidates, time.Now())
 		candidates = filterAuthsToIDs(candidates, selectedTier)
 		affinityCandidates = filterAuthsToIDs(affinityCandidates, selectedTier)
 		accountingCandidates = filterAuthsToIDs(accountingCandidates, selectedTier)
