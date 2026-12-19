@@ -153,6 +153,10 @@ type ClientConfig struct {
 
 // ClaudeClientConfig controls client-facing Claude protocol compatibility.
 type ClaudeClientConfig struct {
+	// RequestModelAliases accepts legacy names on Claude message and token-count
+	// requests. The target is an existing public route, never a credential ID.
+	RequestModelAliases map[string]string `yaml:"request-model-aliases,omitempty" json:"request-model-aliases,omitempty"`
+
 	// ShowCodexCommentary mirrors public Codex progress into visible Claude text.
 	// Default false preserves the existing hidden-commentary behavior.
 	ShowCodexCommentary bool `yaml:"show-codex-commentary" json:"show-codex-commentary"`
