@@ -498,6 +498,12 @@ client:
     # for replay. Genuine reasoning summaries remain thinking blocks.
     # Default false preserves existing behavior for clients such as TTS consumers.
     show-codex-commentary: false
+    # Accept older model IDs in messages and token counts without advertising them.
+    # Each exact name maps once to an existing public alias before account selection.
+    # The target must represent the same upstream model. Thinking suffixes are retained.
+    # request-model-aliases:
+    #   claude-opus-5-5: opus-heavy
+    #   claude-opus-5-5-lean: opus-lean
 
 # Shared upstream behavior applies to OAuth and API-key credentials.
 upstream:

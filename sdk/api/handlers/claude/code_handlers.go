@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -85,8 +86,7 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 		return
 	}
 
-	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
-	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
+	rawJSON = h.rewriteRequestModel(rawJSON)
 
 	// Check if the client requested a streaming response.
 	streamResult := ojson.GetBytesNoCopy(rawJSON, "stream")
@@ -117,8 +117,7 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 		return
 	}
 
-	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
-	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
+	rawJSON = h.rewriteRequestModel(rawJSON)
 
 	c.Header("Content-Type", "application/json")
 
@@ -138,19 +137,28 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 	cliCancel()
 }
 
-// rewriteClaudeDDModelInBody decodes model IDs of the form claude-fable-5-dd-<reversed>
-// back into the original model name used for routing and upstream requests.
-func rewriteClaudeDDModelInBody(rawJSON []byte) []byte {
+// Normalize the body once so the router, credential policy and executor all
+// see the same public model. Request aliases never enter the model registry.
+func (h *ClaudeCodeAPIHandler) rewriteRequestModel(rawJSON []byte) []byte {
 	modelName := ojson.GetBytesNoCopy(rawJSON, "model").String()
 	resolved := claudemodels.ResolveClaudeModelIDPrefix(modelName)
+	if cfg := h.CurrentConfig(); cfg != nil && len(cfg.Client.Claude.RequestModelAliases) > 0 {
+		base := thinking.ParseSuffix(resolved)
+		if alias := strings.TrimSpace(cfg.Client.Claude.RequestModelAliases[base.ModelName]); alias != "" && base.ModelName != "" {
+			resolved = alias
+			if base.HasSuffix {
+				resolved += "(" + base.RawSuffix + ")"
+			}
+		}
+	}
 	if resolved == modelName {
 		return rawJSON
 	}
-	updated, errSet := ojson.SetBytes(rawJSON, "model", resolved)
-	if errSet != nil {
+	doc := ojson.NewDoc(rawJSON)
+	if errSet := doc.Set("model", resolved); errSet != nil {
 		return rawJSON
 	}
-	return updated
+	return doc.Bytes()
 }
 
 // ClaudeModels handles the Claude models listing endpoint.

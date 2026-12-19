@@ -7,6 +7,7 @@ import (
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -59,6 +60,11 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 		if skipped {
 			continue
 		}
+		if plan.Provider == "claude" && plan.Quota.Reason == "credential_quota" {
+			// A later sign-in failure is independent of an already confirmed
+			// rejection. Never bill during the grace period after the reset.
+			exhausted = claudePlanExhausted(plan.Quota, now)
+		}
 		if !exhausted {
 			return plans
 		}
@@ -68,6 +74,47 @@ func (m *Manager) planFirstTierCandidates(ctx context.Context, cfg *internalconf
 		return plans
 	}
 	return paid
+}
+
+// Older verification probes retained Claude's rejection headers but dropped
+// the exhaustion flag. Accept only an explicit shared window tied to this
+// credential cooldown, never passive usage, overage, or a generic retry hint.
+func claudePlanExhausted(q QuotaState, now time.Time) bool {
+	if !q.Exceeded || !q.NextRecoverAt.After(now) || len(q.cooldownSignals) == 0 {
+		return false
+	}
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	unified := strings.EqualFold(q.cooldownSignals[prefix+"Status"], "rejected")
+	if !q.Exhausted && !unified {
+		return false
+	}
+	var sharedWindow bool
+	for _, window := range []string{"7d", "5h"} {
+		if !strings.EqualFold(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Status")], "rejected") {
+			continue
+		}
+		sharedWindow = true
+		reset, ok := util.ParseClaudeReset(q.cooldownSignals[claudeUnifiedWindowHeader(window, "Reset")])
+		if !ok || !reset.After(now) || reset.After(q.NextRecoverAt) {
+			continue
+		}
+		// Require the matching stored deadline for legacy records. The Claude
+		// parser adds up to 30s grace. Retry-After never extends paid access.
+		if q.Exhausted || q.NextRecoverAt.Unix()-reset.Unix() <= 30 {
+			return true
+		}
+	}
+	// A confirmed shared rejection can omit the individual windows.
+	// Never substitute a later unified deadline for an expired explicit one.
+	if !q.Exhausted || sharedWindow || !unified {
+		return false
+	}
+	claim := strings.ToLower(q.cooldownSignals[prefix+"Representative-Claim"])
+	if claim != "" && claim != "seven_day" && claim != "five_hour" {
+		return false
+	}
+	reset, ok := util.ParseClaudeReset(q.cooldownSignals[prefix+"Reset"])
+	return ok && reset.After(now) && !reset.After(q.NextRecoverAt)
 }
 
 func planFirstCredentialTier(cfg *internalconfig.Config, candidate *Auth) string {

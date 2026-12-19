@@ -111,7 +111,7 @@ func TestRewriteClaudeDDModelInBody(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := rewriteClaudeDDModelInBody([]byte(tt.body))
+			got := NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{}).rewriteRequestModel([]byte(tt.body))
 			if model := ojson.GetBytesNoCopy(got, "model").String(); model != tt.wantModel {
 				t.Fatalf("model = %q, want %q; body=%s", model, tt.wantModel, string(got))
 			}

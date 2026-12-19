@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -286,7 +287,7 @@ func parseClaudeRateLimitResetAndWindowWithFuzz(headers http.Header, now time.Ti
 	// 2. 5-hour window reset (only when rejected)
 	if status5h == "rejected" {
 		if raw := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-5h-Reset"); raw != "" {
-			if t, ok := parseUnixOrTimestamp(raw); ok && t.After(now) {
+			if t, ok := util.ParseClaudeReset(raw); ok && t.After(now) {
 				candidateDeadlines = append(candidateDeadlines, t)
 				reset5h = t
 			}
@@ -296,7 +297,7 @@ func parseClaudeRateLimitResetAndWindowWithFuzz(headers http.Header, now time.Ti
 	// 3. 7-day window reset (only when rejected)
 	if status7d == "rejected" {
 		if raw := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-7d-Reset"); raw != "" {
-			if t, ok := parseUnixOrTimestamp(raw); ok && t.After(now) {
+			if t, ok := util.ParseClaudeReset(raw); ok && t.After(now) {
 				candidateDeadlines = append(candidateDeadlines, t)
 				reset7d = t
 			}
@@ -306,7 +307,7 @@ func parseClaudeRateLimitResetAndWindowWithFuzz(headers http.Header, now time.Ti
 	// 4. Fable-specific 7-day window reset (only when rejected and not an overage/Fable-only rejection)
 	if status7dOI == "rejected" && !overageOnlyRejection {
 		if raw := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-7d_oi-Reset"); raw != "" {
-			if t, ok := parseUnixOrTimestamp(raw); ok && t.After(now) {
+			if t, ok := util.ParseClaudeReset(raw); ok && t.After(now) {
 				candidateDeadlines = append(candidateDeadlines, t)
 			}
 		}
@@ -325,7 +326,7 @@ func parseClaudeRateLimitResetAndWindowWithFuzz(headers http.Header, now time.Ti
 			// the overage reset, it is the billing-period boundary, not a rate-limit
 			// recovery time.
 			if !claudeUnifiedResetIsOverageBillingBoundary(headers, raw) {
-				if resetAt, ok := parseUnixOrTimestamp(raw); ok && resetAt.After(now) {
+				if resetAt, ok := util.ParseClaudeReset(raw); ok && resetAt.After(now) {
 					candidateDeadlines = append(candidateDeadlines, resetAt)
 				}
 			}
@@ -390,8 +391,8 @@ func claudeUnifiedResetIsOverageBillingBoundary(headers http.Header, unifiedRese
 		return false
 	}
 	overageReset := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-Overage-Reset")
-	unifiedAt, okUnified := parseUnixOrTimestamp(unifiedReset)
-	overageAt, okOverage := parseUnixOrTimestamp(overageReset)
+	unifiedAt, okUnified := util.ParseClaudeReset(unifiedReset)
+	overageAt, okOverage := util.ParseClaudeReset(overageReset)
 	if !okUnified || !okOverage {
 		return false
 	}
@@ -449,25 +450,6 @@ func hasHeaderCaseInsensitive(h http.Header, target string) bool {
 		}
 	}
 	return false
-}
-
-func parseUnixOrTimestamp(raw string) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 {
-		secInt := int64(sec)
-		nsec := int64((sec - float64(secInt)) * 1e9)
-		return time.Unix(secInt, nsec), true
-	}
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t, true
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		return t, true
-	}
-	return time.Time{}, false
 }
 
 func parseRetryAfterHeader(raw string, now time.Time) (time.Time, bool) {

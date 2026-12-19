@@ -43,7 +43,8 @@ func (e *issue7711ClaudeExecutor) Execute(_ context.Context, _ *coreauth.Auth, r
 func (e *issue7711ClaudeExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	coreexecutor.MarkUpstreamAttempt(context.Background())
 	e.record(req, opts)
-	chunks := make(chan coreexecutor.StreamChunk)
+	chunks := make(chan coreexecutor.StreamChunk, 1)
+	chunks <- coreexecutor.StreamChunk{Payload: []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")}
 	close(chunks)
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
 }
